@@ -1,0 +1,11 @@
+[package]
+name = "clipnote_core"
+version = "0.1.0"
+edition = "2021"
+description = "ClipNote core: mind-map layout, spatial index (later: search, sync merge, import/export)"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
