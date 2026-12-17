@@ -18,7 +18,11 @@ void main() {
   runApp(const ClipNoteApp());
 }
 
-const kAccent = Color(0xFF0057FF);
+const kAccent = Color(0xFF0B6FE0);
+const kSidebar = Color(0xFFDCE9F5);
+const kSidebarDeep = Color(0xFFC9DDF2);
+const kInk = Color(0xFF1C2733);
+const kMuted = Color(0xFF7A8794);
 
 class ClipNoteApp extends StatelessWidget {
   const ClipNoteApp({super.key});
@@ -35,6 +39,25 @@ class ClipNoteApp extends StatelessWidget {
           brightness: Brightness.light,
         ).copyWith(primary: kAccent, surface: Colors.white),
         scaffoldBackgroundColor: Colors.white,
+        cardTheme: CardThemeData(
+          color: Colors.white,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFFE6ECF2)),
+          ),
+        ),
+        chipTheme: ChipThemeData(
+          backgroundColor: const Color(0xFFF0F4F8),
+          selectedColor: const Color(0xFFDCE9F5),
+          side: BorderSide.none,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+          ),
+        ),
       ),
       home: const SpikeHome(),
     );
@@ -49,25 +72,123 @@ class SpikeHome extends StatefulWidget {
 
 class _SpikeHomeState extends State<SpikeHome> {
   int _tab = 0;
+  static const _items = [
+    (Icons.home_outlined, '主页'),
+    (Icons.draw_outlined, '手写笔记'),
+    (Icons.account_tree_outlined, '脑图'),
+    (Icons.fact_check_outlined, '自测'),
+  ];
+  static const _titles = ['今天从哪里开始？', '手写笔记', '脑图', '自动化自测'];
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('ClipNote · 技术 Spike'),
-        actions: const [Padding(padding: EdgeInsets.only(right: 12), child: FpsMeter())],
-      ),
-      body: IndexedStack(
-        index: _tab,
-        children: const [PdfSpike(), InkSpike(), MindSpike(), SelfTestSpike()],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.picture_as_pdf_outlined), label: 'PDF 摘录'),
-          NavigationDestination(icon: Icon(Icons.draw_outlined), label: '手写'),
-          NavigationDestination(icon: Icon(Icons.account_tree_outlined), label: '脑图 5000'),
-          NavigationDestination(icon: Icon(Icons.fact_check_outlined), label: '自测'),
+      body: Row(
+        children: [
+          Container(
+            width: 232,
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [kSidebar, kSidebarDeep],
+              ),
+            ),
+            child: SafeArea(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 20, 20, 4),
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_note, color: kAccent, size: 28),
+                        SizedBox(width: 8),
+                        Text('ClipNote',
+                            style: TextStyle(
+                                fontSize: 19, fontWeight: FontWeight.w800, color: kInk)),
+                      ],
+                    ),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 2, 20, 16),
+                    child: Text('摘录 · 脑图 · 复习',
+                        style: TextStyle(fontSize: 12, color: kMuted)),
+                  ),
+                  for (var i = 0; i < _items.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+                      child: Material(
+                        color: _tab == i ? Colors.white : Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => setState(() => _tab = i),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                            child: Row(
+                              children: [
+                                Icon(_items[i].$1,
+                                    size: 20,
+                                    color: _tab == i ? kAccent : kMuted),
+                                const SizedBox(width: 12),
+                                Text(_items[i].$2,
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight:
+                                          _tab == i ? FontWeight.w700 : FontWeight.w500,
+                                      color: kInk,
+                                    )),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  const Spacer(),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 0, 20, 6),
+                    child: Text('我的笔记', style: TextStyle(fontSize: 13, color: kMuted)),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 0, 20, 6),
+                    child: Text('收藏', style: TextStyle(fontSize: 13, color: kMuted)),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 0, 20, 20),
+                    child: Text('设置', style: TextStyle(fontSize: 13, color: kMuted)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: Column(
+              children: [
+                SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 18, 24, 6),
+                    child: Row(
+                      children: [
+                        Text(_titles[_tab],
+                            style: const TextStyle(
+                                fontSize: 24, fontWeight: FontWeight.w800, color: kInk)),
+                        const Spacer(),
+                        const FpsMeter(),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: IndexedStack(
+                    index: _tab,
+                    children: const [PdfSpike(), InkSpike(), MindSpike(), SelfTestSpike()],
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -203,7 +324,7 @@ class _PdfSpikeState extends State<PdfSpike> {
                   _path!,
                   controller: _controller,
                   params: PdfViewerParams(
-                    backgroundColor: const Color(0xFFF2F2F2),
+                    backgroundColor: const Color(0xFFF4F7FA),
                     textSelectionParams: PdfTextSelectionParams(
                       enabled: true,
                       onTextSelectionChange: _onSelection,
@@ -224,8 +345,8 @@ class _PdfSpikeState extends State<PdfSpike> {
           constraints: const BoxConstraints(maxHeight: 180),
           padding: const EdgeInsets.all(12),
           decoration: const BoxDecoration(
-            color: Color(0xFFF7F9FF),
-            border: Border(top: BorderSide(color: Color(0xFFE3E8F5))),
+            color: Color(0xFFF4F8FC),
+            border: Border(top: BorderSide(color: Color(0xFFE6ECF2))),
           ),
           child: SingleChildScrollView(
             child: SelectableText(_selectionInfo, style: const TextStyle(fontSize: 13)),
@@ -374,7 +495,7 @@ class _InkSpikeState extends State<InkSpike> {
             onPointerCancel: _up,
             onPointerHover: (e) => setState(() => _record(e)),
             child: Container(
-              color: const Color(0xFFFCFCFA),
+              color: Colors.white,
               child: CustomPaint(
                 painter: _InkPainter(_strokes),
                 size: Size.infinite,
@@ -556,7 +677,7 @@ class _MindSpikeState extends State<MindSpike> with SingleTickerProviderStateMix
               _offset = _gestureOffset + (d.focalPoint - _gestureFocal);
             }),
             child: Container(
-              color: const Color(0xFFFCFCFA),
+              color: Colors.white,
               child: CustomPaint(
                 painter: _MindPainter(
                   nodes: _nodes,
@@ -613,12 +734,12 @@ class _MindPainter extends CustomPainter {
     ).inflate(300);
 
     final linePaint = Paint()
-      ..color = const Color(0xFFB9C6E8)
+      ..color = const Color(0xFFB9D2EE)
       ..strokeWidth = 1.5 / scale
       ..style = PaintingStyle.stroke;
     final fillPaint = Paint()..color = Colors.white;
     final borderPaint = Paint()
-      ..color = const Color(0xFFD5DCEF)
+      ..color = const Color(0xFFD9E4F0)
       ..strokeWidth = 1.0 / scale
       ..style = PaintingStyle.stroke;
     final showText = scale > 0.32;
