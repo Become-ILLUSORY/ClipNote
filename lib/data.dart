@@ -46,6 +46,7 @@ class NoteNode {
     required this.createdAt,
     this.color = 0xFF0B6FE0,
     this.folded = false,
+    this.imagePath,
   });
   final int id;
   final int bookId;
@@ -56,6 +57,7 @@ class NoteNode {
   final int createdAt;
   final int color;
   final bool folded;
+  final String? imagePath;
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -67,6 +69,7 @@ class NoteNode {
         'createdAt': createdAt,
         'color': color,
         'folded': folded ? 1 : 0,
+        'imagePath': imagePath,
       };
 
   factory NoteNode.fromJson(Map<String, dynamic> j) => NoteNode(
@@ -79,6 +82,7 @@ class NoteNode {
         createdAt: j['createdAt'] as int,
         color: (j['color'] as int?) ?? 0xFF0B6FE0,
         folded: ((j['folded'] as int?) ?? 0) != 0,
+        imagePath: j['imagePath'] as String?,
       );
 }
 
@@ -150,6 +154,10 @@ class ClipStore {
         due_at INTEGER NOT NULL DEFAULT 0,
         last_review_at INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS settings(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS strokes(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         book_id INTEGER NOT NULL REFERENCES books(id),
@@ -175,6 +183,7 @@ class ClipStore {
     addColumn('books', 'set_id', 'INTEGER');
     addColumn('notes', 'color', 'INTEGER NOT NULL DEFAULT 4280318176');
     addColumn('notes', 'folded', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('notes', 'image_path', 'TEXT');
     return ClipStore._(db, docs);
   }
 
@@ -236,6 +245,19 @@ class ClipStore {
         [DateTime.now().millisecondsSinceEpoch, bookId]);
   }
 
+  String? setting(String key) {
+    final rows = _db.select('SELECT value FROM settings WHERE key = ?', [key]);
+    return rows.isEmpty ? null : rows.first['value'] as String;
+  }
+
+  void setSetting(String key, String value) => _db.execute(
+        'INSERT INTO settings(key, value) VALUES(?,?) '
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        [key, value],
+      );
+
+  Directory get docsDir => _docs;
+
   // ---- study sets ----
   List<StudySet> studySets() {
     final rows = _db.select('SELECT * FROM study_sets ORDER BY created_at');
@@ -280,6 +302,7 @@ class ClipStore {
         createdAt: r['created_at'] as int,
         color: (r['color'] as int?) ?? 0xFF0B6FE0,
         folded: ((r['folded'] as int?) ?? 0) != 0,
+        imagePath: r['image_path'] as String?,
       );
 
   List<NoteNode> notesForBook(int bookId) {
@@ -297,11 +320,12 @@ class ClipStore {
     int? page,
     List<Map<String, Object?>>? bounds,
     int color = 0xFF0B6FE0,
+    String? imagePath,
   }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     _db.execute(
-      'INSERT INTO notes(book_id, parent_id, title, page, bounds_json, created_at, color) VALUES(?,?,?,?,?,?,?)',
-      [bookId, parentId, title, page, bounds == null ? null : jsonEncode(bounds), now, color],
+      'INSERT INTO notes(book_id, parent_id, title, page, bounds_json, created_at, color, image_path) VALUES(?,?,?,?,?,?,?,?)',
+      [bookId, parentId, title, page, bounds == null ? null : jsonEncode(bounds), now, color, imagePath],
     );
     return NoteNode(
       id: _db.lastInsertRowId,
@@ -311,6 +335,7 @@ class ClipStore {
       page: page,
       createdAt: now,
       color: color,
+      imagePath: imagePath,
     );
   }
 
@@ -351,7 +376,7 @@ class ClipStore {
       _db.execute('DELETE FROM notes WHERE book_id = ?', [bookId]);
       for (final n in snapshot) {
         _db.execute(
-          'INSERT INTO notes(id, book_id, parent_id, title, page, bounds_json, created_at, color, folded) VALUES(?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO notes(id, book_id, parent_id, title, page, bounds_json, created_at, color, folded, image_path) VALUES(?,?,?,?,?,?,?,?,?,?)',
           [
             n.id,
             bookId,
@@ -362,6 +387,7 @@ class ClipStore {
             n.createdAt,
             n.color,
             n.folded ? 1 : 0,
+            n.imagePath,
           ],
         );
       }
@@ -451,7 +477,7 @@ extension ClipStoreCards on ClipStore {
     final now = DateTime.now().millisecondsSinceEpoch;
     final rows = _db.select(
       'SELECT c.*, n.book_id, n.parent_id, n.title, n.page, n.bounds_json, '
-      'n.created_at AS note_created, n.color, n.folded, b.title AS book_title '
+      'n.created_at AS note_created, n.color, n.folded, n.image_path, b.title AS book_title '
       'FROM cards c JOIN notes n ON n.id = c.note_id '
       'JOIN books b ON b.id = n.book_id '
       'WHERE c.due_at <= ? ORDER BY c.due_at LIMIT ?',
@@ -472,6 +498,7 @@ extension ClipStoreCards on ClipStore {
             createdAt: r['note_created'] as int,
             color: (r['color'] as int?) ?? 0xFF0B6FE0,
             folded: ((r['folded'] as int?) ?? 0) != 0,
+            imagePath: r['image_path'] as String?,
           ),
           fsrs: FsrsState(
             stability: (r['stability'] as num).toDouble(),

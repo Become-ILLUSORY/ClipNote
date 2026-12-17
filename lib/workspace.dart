@@ -8,8 +8,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'dart:async';
+
 import 'data.dart';
-import 'ink.dart';
+import 'excerpt_logic.dart';
+import 'excerpt_toolbar.dart';
+import 'ink.dart' hide pointInPolygon;
 import 'spike_log.dart';
 
 enum MindLayout { right, left, both }
@@ -39,10 +43,33 @@ class _WorkspacePageState extends State<WorkspacePage> {
   int? _selectedNoteId;
   int _currentPage = 1;
 
-  // Excerpt pen
-  bool _excerptMode = false;
-  bool _autoNode = true;
+  // Excerpt tools: pen executes the active tool, fingers pan/zoom.
+  ExcerptTool _tool = ExcerptTool.read;
+  bool get _excerptMode => _tool != ExcerptTool.read;
+  bool _autoNode = true; // continuous excerpt
   bool _autoExtend = true;
+  int _excerptColor = 0xFF0B6FE0;
+  final _deduper = ExcerptDeduper();
+  // Rect / lasso shape in progress (screen points + pdf points).
+  List<Offset> _shapeScreen = [];
+  List<Offset> _shapePdf = [];
+  int? _shapePage;
+  PdfPage? _shapePdfPage;
+  String? _pendingImage;
+  // Result bar after an excerpt lands.
+  int? _resultNoteId;
+  String? _resultTitle;
+  Timer? _resultTimer;
+  // Search hit flash.
+  ({int page, double l, double t, double r, double b})? _flash;
+  bool _flashOn = true;
+  Timer? _flashTimer;
+  // Double-tap sentence excerpt (text tool).
+  DateTime? _lastPenTapAt;
+  Offset? _lastPenTapPos;
+  bool _doubleTapConsumed = false;
+  Offset? _hlDownPos;
+  DateTime? _hlDownAt;
   int? _penPage;
   PdfPageRawText? _penText;
   int? _penStart;
@@ -50,8 +77,6 @@ class _WorkspacePageState extends State<WorkspacePage> {
   final _pageTextCache = <int, PdfPageRawText?>{};
   int? _penPointer;
   final _touchPointers = <int, Offset>{};
-  String? _lastExcerptKey;
-  DateTime? _lastExcerptAt;
 
   // Mind canvas
   MindLayout _layoutMode = MindLayout.right;
@@ -70,9 +95,11 @@ class _WorkspacePageState extends State<WorkspacePage> {
   Offset _dragGrab = Offset.zero;
   int? _dropTargetId;
   bool _dragMoved = false;
-  DateTime? _downTime;
   Offset? _downPos;
   int? _downNoteId;
+  int? _foldTapPointer;
+  Timer? _longPressTimer;
+  bool _longPressFired = false;
 
   // Ink layer
   InkTool _inkTool = InkTool.select;
@@ -99,8 +126,20 @@ class _WorkspacePageState extends State<WorkspacePage> {
     _currentPage = widget.book.lastPage;
     widget.store.touchBook(widget.book.id);
     _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
     _reload();
+  }
+
+  @override
+  void dispose() {
+    _resultTimer?.cancel();
+    _flashTimer?.cancel();
+    _longPressTimer?.cancel();
+    super.dispose();
   }
 
   void _reload() {
@@ -174,30 +213,9 @@ class _WorkspacePageState extends State<WorkspacePage> {
     return t;
   }
 
-  int? _charAt(PdfPageRawText text, PdfPoint point) {
-    var best = -1;
-    var bestDist = double.infinity;
-    for (var i = 0; i < text.charRects.length; i++) {
-      final r = text.charRects[i];
-      if (r.isEmpty) continue;
-      final cx = (r.left + r.right) / 2;
-      final cy = (r.top + r.bottom) / 2;
-      final d = (point.x - cx).abs() + (point.y - cy).abs() * 4;
-      if (d < bestDist) {
-        bestDist = d;
-        best = i;
-      }
-    }
-    return best < 0 ? null : best;
-  }
-
-  bool _isPen(PointerEvent e) =>
-      e.kind == ui.PointerDeviceKind.stylus ||
-      e.kind == ui.PointerDeviceKind.invertedStylus;
-
   Future<void> _penDown(PointerDownEvent e) async {
-    if (!_isPen(e)) {
-      // Finger in excerpt mode pans the document, never selects.
+    if (arbitrate(_tool, e.kind) != PointerRole.tool) {
+      // Finger in excerpt mode pans/zooms the document, never selects.
       _touchPointers[e.pointer] = e.localPosition;
       return;
     }
@@ -206,9 +224,37 @@ class _WorkspacePageState extends State<WorkspacePage> {
     final local = e.localPosition;
     final hit = _pdf.getPdfPageHitTestResult(local, useDocumentLayoutCoordinates: false);
     if (hit == null) return;
+    // Double-tap with the text tool excerpts the whole sentence.
+    final now = DateTime.now();
+    if (_tool == ExcerptTool.text &&
+        _lastPenTapAt != null &&
+        now.difference(_lastPenTapAt!).inMilliseconds < 380 &&
+        _lastPenTapPos != null &&
+        (local - _lastPenTapPos!).distance < 28) {
+      _doubleTapConsumed = true;
+      _lastPenTapAt = null;
+      final text = await _textOf(hit.page);
+      if (text == null || !mounted) return;
+      final idx = nearestChar(text, hit.offset);
+      if (idx == null) return;
+      final (start, end) = extendToSentence(text.fullText, idx, idx + 1);
+      _finishTextExcerpt(text, hit.page.pageNumber, start, end);
+      return;
+    }
+    _lastPenTapAt = now;
+    _lastPenTapPos = local;
+    if (_tool == ExcerptTool.rect || _tool == ExcerptTool.lasso) {
+      setState(() {
+        _shapeScreen = [local];
+        _shapePdf = [Offset(hit.offset.x, hit.offset.y)];
+        _shapePage = hit.page.pageNumber;
+        _shapePdfPage = hit.page;
+      });
+      return;
+    }
     final text = await _textOf(hit.page);
     if (text == null || !mounted) return;
-    final idx = _charAt(text, hit.offset);
+    final idx = nearestChar(text, hit.offset);
     setState(() {
       _penPage = hit.page.pageNumber;
       _penText = text;
@@ -218,31 +264,82 @@ class _WorkspacePageState extends State<WorkspacePage> {
   }
 
   void _penMove(PointerMoveEvent e) {
-    if (!_isPen(e)) {
+    if (arbitrate(_tool, e.kind) != PointerRole.tool) {
       final prev = _touchPointers[e.pointer];
-      if (prev != null && _touchPointers.length == 1) {
-        final delta = e.localPosition - prev;
-        _pdf.value = Matrix4.translationValues(delta.dx, delta.dy, 0) * _pdf.value;
+      if (prev != null) {
+        if (_touchPointers.length == 1) {
+          final delta = e.localPosition - prev;
+          _pdf.value =
+              Matrix4.translationValues(delta.dx, delta.dy, 0) * _pdf.value;
+        } else if (_touchPointers.length == 2) {
+          // Pinch zoom around the focal point.
+          final others = _touchPointers.entries
+              .where((en) => en.key != e.pointer)
+              .map((en) => en.value)
+              .toList();
+          final oldDist = (prev - others.first).distance;
+          final newDist = (e.localPosition - others.first).distance;
+          if (oldDist > 0) {
+            final focal = (e.localPosition + others.first) / 2;
+            final k = (newDist / oldDist).clamp(0.8, 1.25);
+            _pdf.value = Matrix4.translationValues(focal.dx, focal.dy, 0) *
+                Matrix4.diagonal3Values(k, k, 1) *
+                Matrix4.translationValues(-focal.dx, -focal.dy, 0) *
+                _pdf.value;
+          }
+        }
       }
       _touchPointers[e.pointer] = e.localPosition;
       return;
     }
     if (e.pointer != _penPointer) return;
     final local = e.localPosition;
+    if (_tool == ExcerptTool.rect || _tool == ExcerptTool.lasso) {
+      final hit =
+          _pdf.getPdfPageHitTestResult(local, useDocumentLayoutCoordinates: false);
+      setState(() {
+        if (_tool == ExcerptTool.rect) {
+          _shapeScreen = [_shapeScreen.first, local];
+        } else {
+          _shapeScreen = [..._shapeScreen, local];
+        }
+        if (hit != null && hit.page.pageNumber == _shapePage) {
+          final pt = Offset(hit.offset.x, hit.offset.y);
+          if (_tool == ExcerptTool.rect) {
+            _shapePdf = [_shapePdf.first, pt];
+          } else {
+            _shapePdf = [..._shapePdf, pt];
+          }
+        }
+      });
+      return;
+    }
     if (_penText == null || _penPage == null) return;
     final hit = _pdf.getPdfPageHitTestResult(local, useDocumentLayoutCoordinates: false);
     if (hit == null || hit.page.pageNumber != _penPage) return;
-    final idx = _charAt(_penText!, hit.offset);
+    final idx = nearestChar(_penText!, hit.offset);
     if (idx != null && idx != _penEnd) setState(() => _penEnd = idx);
   }
 
   void _penUp(PointerEvent e) {
-    if (!_isPen(e)) {
+    if (arbitrate(_tool, e.kind) != PointerRole.tool) {
       _touchPointers.remove(e.pointer);
       return;
     }
     if (e.pointer != _penPointer) return;
     _penPointer = null;
+    if (_doubleTapConsumed) {
+      _doubleTapConsumed = false;
+      return;
+    }
+    if (_tool == ExcerptTool.rect) {
+      _finishRectExcerpt();
+      return;
+    }
+    if (_tool == ExcerptTool.lasso) {
+      _finishLassoExcerpt();
+      return;
+    }
     final text = _penText;
     if (text == null || _penStart == null || _penEnd == null || _penPage == null) {
       setState(() {
@@ -254,46 +351,145 @@ class _WorkspacePageState extends State<WorkspacePage> {
     var start = math.min(_penStart!, _penEnd!);
     var end = math.max(_penStart!, _penEnd!) + 1;
     if (_autoExtend) {
-      const stops = '。！？；.!?;\n';
-      while (start > 0 && !stops.contains(text.fullText[start - 1])) {
-        start--;
-      }
-      while (end < text.fullText.length && !stops.contains(text.fullText[end - 1])) {
-        end++;
-      }
+      (start, end) = extendToSentence(text.fullText, start, end);
     }
-    final excerpt = text.fullText.substring(start, end).trim();
-    double? l, t, r, b;
-    for (var i = start; i < end && i < text.charRects.length; i++) {
-      final cr = text.charRects[i];
-      if (cr.isEmpty) continue;
-      l = l == null ? cr.left : math.min(l, cr.left);
-      t = t == null ? cr.top : math.max(t, cr.top);
-      r = r == null ? cr.right : math.max(r, cr.right);
-      b = b == null ? cr.bottom : math.min(b, cr.bottom);
-    }
+    final page = _penPage!;
     setState(() {
-      _pendingText = excerpt.isEmpty ? null : excerpt;
-      _pendingPage = _penPage;
-      _pendingBounds = [
-        {'page': _penPage, 'start': start, 'end': end, 'l': l, 't': t, 'r': r, 'b': b},
-      ];
       _penStart = null;
       _penEnd = null;
     });
-    SpikeLog.log('excerpt-pen', 'page=$_penPage chars=${excerpt.length} auto=$_autoNode');
-    final key = '$_penPage:$start:$end';
-    final now = DateTime.now();
-    final duplicate = key == _lastExcerptKey &&
-        _lastExcerptAt != null &&
-        now.difference(_lastExcerptAt!).inSeconds < 3;
-    _lastExcerptKey = key;
-    _lastExcerptAt = now;
-    if (duplicate) {
-      setState(() => _pendingText = null);
+    _finishTextExcerpt(text, page, start, end);
+  }
+
+  void _finishTextExcerpt(PdfPageRawText text, int page, int start, int end) {
+    final excerpt = text.fullText.substring(start, end).trim();
+    if (excerpt.isEmpty) return;
+    if (!_deduper.accept('text:$page:$start:$end')) return;
+    final bounds = boundsForIndices(text, [for (var i = start; i < end; i++) i]);
+    setState(() {
+      _pendingText = excerpt;
+      _pendingPage = page;
+      _pendingImage = null;
+      _pendingBounds = [
+        {
+          'page': page, 'start': start, 'end': end,
+          'l': bounds?.left, 't': bounds?.top,
+          'r': bounds?.right, 'b': bounds?.bottom,
+        },
+      ];
+    });
+    SpikeLog.log('excerpt', 'tool=${_tool.name} page=$page chars=${excerpt.length}');
+    if (_autoNode) _excerpt();
+  }
+
+  Future<void> _finishRectExcerpt() async {
+    final page = _shapePage;
+    final pdfPage = _shapePdfPage;
+    final pts = _shapePdf;
+    setState(() {
+      _shapeScreen = [];
+      _shapePdf = [];
+    });
+    if (page == null || pdfPage == null || pts.length < 2) return;
+    final rect = PdfRect(
+      math.min(pts.first.dx, pts.last.dx),
+      math.max(pts.first.dy, pts.last.dy),
+      math.max(pts.first.dx, pts.last.dx),
+      math.min(pts.first.dy, pts.last.dy),
+    );
+    if (rect.width < 4 || rect.height < 4) return;
+    if (!_deduper.accept(
+        'rect:$page:${rect.left.round()}:${rect.top.round()}:${rect.right.round()}:${rect.bottom.round()}')) {
       return;
     }
-    if (_autoNode && excerpt.isNotEmpty) _excerpt();
+    final text = await _textOf(pdfPage);
+    final indices = text == null ? const <int>[] : charsInRect(text, rect);
+    final excerpt = text == null ? '' : textForIndices(text, indices);
+    final imagePath = await _renderCrop(pdfPage, rect);
+    if (!mounted) return;
+    setState(() {
+      _pendingText = excerpt.isEmpty ? '图片摘录 · 第 $page 页' : excerpt;
+      _pendingPage = page;
+      _pendingImage = imagePath;
+      _pendingBounds = [
+        {
+          'page': page,
+          'start': indices.isEmpty ? null : indices.first,
+          'end': indices.isEmpty ? null : indices.last + 1,
+          'l': rect.left, 't': rect.top, 'r': rect.right, 'b': rect.bottom,
+        },
+      ];
+    });
+    SpikeLog.log('excerpt',
+        'tool=rect page=$page chars=${excerpt.length} image=${imagePath != null}');
+    if (_autoNode) _excerpt();
+  }
+
+  Future<void> _finishLassoExcerpt() async {
+    final page = _shapePage;
+    final pdfPage = _shapePdfPage;
+    final polygon = _shapePdf;
+    setState(() {
+      _shapeScreen = [];
+      _shapePdf = [];
+    });
+    if (page == null || pdfPage == null || polygon.length < 3) return;
+    final text = await _textOf(pdfPage);
+    if (text == null || !mounted) return;
+    final indices = charsInPolygon(text, polygon);
+    if (indices.isEmpty) {
+      _snack('套索内没有文字');
+      return;
+    }
+    if (!_deduper.accept('lasso:$page:${indices.first}:${indices.last}')) return;
+    final excerpt = textForIndices(text, indices);
+    final bounds = boundsForIndices(text, indices);
+    setState(() {
+      _pendingText = excerpt;
+      _pendingPage = page;
+      _pendingImage = null;
+      _pendingBounds = [
+        {
+          'page': page, 'start': indices.first, 'end': indices.last + 1,
+          'l': bounds?.left, 't': bounds?.top,
+          'r': bounds?.right, 'b': bounds?.bottom,
+        },
+      ];
+    });
+    SpikeLog.log('excerpt', 'tool=lasso page=$page chars=${excerpt.length}');
+    if (_autoNode) _excerpt();
+  }
+
+  /// Render the rect region of a page to a PNG in app documents.
+  Future<String?> _renderCrop(PdfPage page, PdfRect rect) async {
+    try {
+      const scale = 2.5;
+      final fullW = page.width * scale;
+      final fullH = page.height * scale;
+      final x = (rect.left * scale).round().clamp(0, fullW.round());
+      // Render coordinates: origin top-left.
+      final y = ((page.height - rect.top) * scale).round().clamp(0, fullH.round());
+      final w = (rect.width * scale).round().clamp(1, fullW.round() - x);
+      final h = (rect.height * scale).round().clamp(1, fullH.round() - y);
+      final image = await page.render(
+        x: x, y: y, width: w, height: h,
+        fullWidth: fullW, fullHeight: fullH,
+      );
+      if (image == null) return null;
+      final uiImage = await image.createImage();
+      final bytes = await uiImage.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      if (bytes == null) return null;
+      final dir = Directory('${widget.store.docsDir.path}/clips');
+      await dir.create(recursive: true);
+      final file = File(
+          '${dir.path}/clip-${DateTime.now().millisecondsSinceEpoch}.png');
+      await file.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
+      return file.path;
+    } catch (err) {
+      SpikeLog.log('excerpt', 'crop render failed: $err');
+      return null;
+    }
   }
 
   List<Rect> _penPreviewRects() {
@@ -318,19 +514,26 @@ class _WorkspacePageState extends State<WorkspacePage> {
     if (text == null) return;
     _pushUndo();
     final title = text.length > 80 ? '${text.substring(0, 80)}…' : text;
-    final parent = _notes.where((n) => n.id == _selectedNoteId).firstOrNull;
     final note = widget.store.addNote(
       bookId: widget.book.id,
       parentId: _selectedNoteId,
       title: title,
       page: _pendingPage,
       bounds: _pendingBounds,
-      color: parent?.color ?? 0xFF0B6FE0,
+      color: _excerptColor,
+      imagePath: _pendingImage,
     );
     SpikeLog.log('excerpt', 'note=${note.id} page=$_pendingPage chars=${text.length}');
     setState(() {
       _pendingText = null;
+      _pendingImage = null;
+      _resultNoteId = note.id;
+      _resultTitle = title;
       _reload();
+    });
+    _resultTimer?.cancel();
+    _resultTimer = Timer(const Duration(milliseconds: 2800), () {
+      if (mounted) setState(() => _resultNoteId = null);
     });
   }
 
@@ -440,6 +643,37 @@ class _WorkspacePageState extends State<WorkspacePage> {
       }
     }
     return out;
+  }
+
+  Rect? _flashScreenRect() {
+    final f = _flash;
+    if (f == null || !_pdf.isReady) return null;
+    try {
+      final docRect = _pdf.calcRectForRectInsidePage(
+        pageNumber: f.page,
+        rect: PdfRect(f.l, f.t, f.r, f.b),
+      );
+      return MatrixUtils.transformRect(_pdf.value, docRect);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _startFlash(int page, PdfRect bounds) {
+    _flash = (page: page, l: bounds.left, t: bounds.top, r: bounds.right, b: bounds.bottom);
+    _flashOn = true;
+    _flashTimer?.cancel();
+    var ticks = 0;
+    _flashTimer = Timer.periodic(const Duration(milliseconds: 220), (t) {
+      ticks++;
+      if (!mounted || ticks > 7) {
+        t.cancel();
+        if (mounted) setState(() => _flash = null);
+        return;
+      }
+      setState(() => _flashOn = !_flashOn);
+    });
+    setState(() {});
   }
 
   @override
@@ -554,20 +788,34 @@ class _WorkspacePageState extends State<WorkspacePage> {
             valueListenable: _pdf,
             builder: (context, _, _) {
               final rects = _highlightRects();
-              return GestureDetector(
+              return Listener(
                 behavior: HitTestBehavior.translucent,
-                onTapUp: _excerptMode
-                    ? null
-                    : (d) {
-                        for (final h in rects) {
-                          if (h.rect.contains(d.localPosition)) {
-                            setState(() => _selectedNoteId = h.noteId);
-                            return;
-                          }
-                        }
-                      },
+                onPointerDown: (e) {
+                  _hlDownPos = e.localPosition;
+                  _hlDownAt = DateTime.now();
+                },
+                onPointerUp: (e) {
+                  // Only a clean tap selects; pans/drags never do.
+                  if (_excerptMode || _inkTool != InkTool.select) return;
+                  if (_hlDownPos == null ||
+                      (e.localPosition - _hlDownPos!).distance > 10 ||
+                      DateTime.now().difference(_hlDownAt!).inMilliseconds > 400) {
+                    return;
+                  }
+                  for (final h in rects) {
+                    if (h.rect.contains(e.localPosition)) {
+                      setState(() => _selectedNoteId = h.noteId);
+                      return;
+                    }
+                  }
+                },
                 child: CustomPaint(
-                  painter: _HighlightPainter(rects, _selectedNoteId),
+                  painter: _HighlightPainter(
+                    rects,
+                    _selectedNoteId,
+                    flashRect: _flashScreenRect(),
+                    flashOn: _flashOn,
+                  ),
                   size: Size.infinite,
                 ),
               );
@@ -584,37 +832,99 @@ class _WorkspacePageState extends State<WorkspacePage> {
               onPointerUp: _penUp,
               onPointerCancel: _penUp,
               child: CustomPaint(
-                painter: _PenPreviewPainter(_penPreviewRects()),
+                painter: _PenPreviewPainter(
+                  _penPreviewRects(),
+                  color: _excerptColor,
+                  shapeScreen: _shapeScreen,
+                  shapeIsRect: _tool == ExcerptTool.rect,
+                ),
                 size: Size.infinite,
               ),
             ),
           ),
         Positioned(
-          left: 14,
-          top: 14,
-          child: Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.94),
-              borderRadius: BorderRadius.circular(999),
-              boxShadow: const [
-                BoxShadow(color: Color(0x220B3A66), blurRadius: 16, offset: Offset(0, 5)),
-              ],
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _modeChip('阅读', !_excerptMode, () => setState(() => _excerptMode = false)),
-                _modeChip('摘录笔', _excerptMode, () => setState(() => _excerptMode = true)),
-                if (_excerptMode) ...[
-                  const SizedBox(width: 4),
-                  _toggleChip('自动成节点', _autoNode, (v) => setState(() => _autoNode = v)),
-                  _toggleChip('扩到整句', _autoExtend, (v) => setState(() => _autoExtend = v)),
-                ],
-              ],
+          left: 0,
+          right: 0,
+          top: 12,
+          child: Center(
+            child: ExcerptToolbar(
+              tool: _tool,
+              onTool: (t) => setState(() {
+                _tool = t;
+                if (t != ExcerptTool.read) _inkTool = InkTool.select;
+                _shapeScreen = [];
+                _shapePdf = [];
+                _penStart = null;
+                _penEnd = null;
+              }),
+              color: _excerptColor,
+              colors: kNodeColors,
+              onColor: (c) {
+                setState(() => _excerptColor = c);
+                widget.store.setSetting('excerpt_color', '$c');
+              },
+              continuous: _autoNode,
+              onContinuous: (v) {
+                setState(() => _autoNode = v);
+                widget.store.setSetting('excerpt_continuous', v ? '1' : '0');
+              },
+              autoExtend: _autoExtend,
+              onAutoExtend: (v) {
+                setState(() => _autoExtend = v);
+                widget.store.setSetting('excerpt_extend', v ? '1' : '0');
+              },
             ),
           ),
         ),
+        if (_resultNoteId != null)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 22,
+            child: Center(
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(16, 6, 6, 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1C2733).withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(999),
+                  boxShadow: const [
+                    BoxShadow(color: Color(0x330B3A66), blurRadius: 18, offset: Offset(0, 6)),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.check_circle_outline,
+                        size: 17, color: Color(_excerptColor)),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 340),
+                      child: Text(
+                        _resultTitle ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _selectedNoteId = _resultNoteId;
+                        _resultNoteId = null;
+                      }),
+                      child: const Text('定位节点'),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        _undo();
+                        setState(() => _resultNoteId = null);
+                      },
+                      child: const Text('撤销'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         if (_pendingText != null && !_autoNode)
           Positioned(
             left: 0,
@@ -649,38 +959,6 @@ class _WorkspacePageState extends State<WorkspacePage> {
             ),
           ),
       ],
-    );
-  }
-
-  Widget _modeChip(String label, bool selected, VoidCallback onTap) {
-    return Material(
-      color: selected ? const Color(0xFF0B6FE0) : Colors.transparent,
-      borderRadius: BorderRadius.circular(999),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          child: Text(label,
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                color: selected ? Colors.white : const Color(0xFF5A6B7A),
-              )),
-        ),
-      ),
-    );
-  }
-
-  Widget _toggleChip(String label, bool value, ValueChanged<bool> onChanged) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 2),
-      child: FilterChip(
-        label: Text(label, style: const TextStyle(fontSize: 12)),
-        selected: value,
-        onSelected: onChanged,
-        visualDensity: VisualDensity.compact,
-      ),
     );
   }
 
@@ -806,7 +1084,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
                     for (final p in st.points)
                       surface == 'mind'
                           ? [p[0] + delta.dx / _scale, p[1] + delta.dy / _scale, p[2]]
-                          : [p[0] + delta.dx / 800, p[1] - delta.dy / 1100, p[2]],
+                          : _docNormDelta(st, p, delta),
                   ],
                   createdAt: st.createdAt,
                 )
@@ -820,6 +1098,24 @@ class _WorkspacePageState extends State<WorkspacePage> {
       return;
     }
     if (_curSurface == surface) _inkAddPoint(e, surface);
+  }
+
+  /// Exact screen->page-normalized delta for doc strokes: divide by the
+  /// page's current on-screen size (pdf y axis points up).
+  List<double> _docNormDelta(InkStroke st, List<double> p, Offset delta) {
+    if (st.page == null || _meta == null || !_pdf.isReady) return p;
+    final page = _meta!.pages[st.page! - 1];
+    final docRect = _pdf.calcRectForRectInsidePage(
+      pageNumber: st.page!,
+      rect: PdfRect(0, page.height, page.width, 0),
+    );
+    final screen = MatrixUtils.transformRect(_pdf.value, docRect);
+    if (screen.width <= 0 || screen.height <= 0) return p;
+    return [
+      p[0] + delta.dx / screen.width,
+      p[1] - delta.dy / screen.height,
+      p[2],
+    ];
   }
 
   void _inkUp(PointerEvent e, String surface) {
@@ -871,12 +1167,20 @@ class _WorkspacePageState extends State<WorkspacePage> {
     _inkUndo.add(() {
       widget.store.deleteStroke(stroke.id);
       _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
     });
     SpikeLog.log('ink-layer',
         'stroke surface=$surface page=$_curPage points=${_curPoints.length} tool=${stroke.tool}');
     setState(() {
       _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
       _curPoints = [];
       _curScreen = [];
@@ -905,11 +1209,19 @@ class _WorkspacePageState extends State<WorkspacePage> {
           );
         }
         _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
       });
       setState(() {
         _lassoSelected = {};
         _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
       });
       return;
@@ -929,6 +1241,10 @@ class _WorkspacePageState extends State<WorkspacePage> {
             points: st.points,
           );
           _strokes = widget.store.strokesForBook(widget.book.id);
+    _excerptColor =
+        int.tryParse(widget.store.setting('excerpt_color') ?? '') ?? _excerptColor;
+    _autoNode = widget.store.setting('excerpt_continuous') != '0';
+    _autoExtend = widget.store.setting('excerpt_extend') != '0';
     _metaDoc().then((_) { if (mounted) setState(() {}); });
         });
         setState(() => _strokes = widget.store.strokesForBook(widget.book.id));
@@ -988,7 +1304,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
         tooltip: tip,
         onPressed: () => setState(() {
           _inkTool = tool;
-          if (tool != InkTool.select) _excerptMode = false;
+          if (tool != InkTool.select) _tool = ExcerptTool.read;
         }),
         icon: Icon(icon, color: selected ? Colors.white : const Color(0xFF5A6B7A)),
         style: IconButton.styleFrom(
@@ -1132,7 +1448,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
 
   Future<void> _showSearch() async {
     final controller = TextEditingController();
-    final results = <({int page, String snippet})>[];
+    final results = <({int page, String snippet, PdfRect? bounds})>[];
     var searching = false;
     await showModalBottomSheet<void>(
       context: context,
@@ -1180,6 +1496,9 @@ class _WorkspacePageState extends State<WorkspacePage> {
                                   snippet: t.fullText
                                       .substring(s, e)
                                       .replaceAll('\n', ' '),
+                                  bounds: boundsForIndices(t, [
+                                    for (var k = idx; k < idx + q.length; k++) k,
+                                  ]),
                                 ));
                                 from = idx + q.length;
                               }
@@ -1207,6 +1526,14 @@ class _WorkspacePageState extends State<WorkspacePage> {
                           onTap: () {
                             Navigator.pop(context);
                             _pdf.goToPage(pageNumber: r.page);
+                            if (r.bounds != null) {
+                              Future.delayed(
+                                const Duration(milliseconds: 350),
+                                () {
+                                  if (mounted) _startFlash(r.page, r.bounds!);
+                                },
+                              );
+                            }
                           },
                         );
                       },
@@ -1331,7 +1658,6 @@ class _WorkspacePageState extends State<WorkspacePage> {
 
   void _mindDown(PointerDownEvent e, ({Map<int, Offset> pos, Map<int, int> side, Set<int> visible}) layout) {
     _pointers[e.pointer] = e.localPosition;
-    _downTime = DateTime.now();
     _downPos = e.localPosition;
     _dragMoved = false;
     if (_pointers.length == 1) {
@@ -1339,15 +1665,26 @@ class _WorkspacePageState extends State<WorkspacePage> {
       final node = _nodeAt(canvas, layout);
       _downNoteId = node?.id;
       if (node != null && _onFoldBadge(node, canvas, layout.pos, layout.side)) {
+        // Fold badge is its own tap target: toggles fold, never touches
+        // selection, never starts a drag.
         widget.store.setNoteFolded(node.id, !node.folded);
         setState(_reload);
         _downNoteId = null;
+        _foldTapPointer = e.pointer;
         return;
       }
       if (node != null) {
         _dragNoteId = node.id;
         _dragPos = layout.pos[node.id];
         _dragGrab = canvas - layout.pos[node.id]!;
+        // Long-press menu fires while still holding, not on release.
+        _longPressFired = false;
+        _longPressTimer?.cancel();
+        _longPressTimer = Timer(const Duration(milliseconds: 450), () {
+          if (!mounted || _dragMoved || _pointers.length != 1) return;
+          _longPressFired = true;
+          _nodeMenu(node);
+        });
       }
     } else {
       // Second finger: cancel node drag, start pinch.
@@ -1388,6 +1725,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
     }
     if (_downPos != null && (e.localPosition - _downPos!).distance > 8) {
       _dragMoved = true;
+      _longPressTimer?.cancel();
     }
     if (_dragNoteId != null && _dragMoved) {
       final canvas = _toCanvas(e.localPosition);
@@ -1404,6 +1742,13 @@ class _WorkspacePageState extends State<WorkspacePage> {
   }
 
   void _mindUp(PointerEvent e, ({Map<int, Offset> pos, Map<int, int> side, Set<int> visible}) layout) {
+    _longPressTimer?.cancel();
+    if (e.pointer == _foldTapPointer) {
+      _foldTapPointer = null;
+      _pointers.remove(e.pointer);
+      _lastFocal = _pointers.isEmpty ? null : _focal();
+      return;
+    }
     final wasSingle = _pointers.length == 1;
     _pointers.remove(e.pointer);
     if (!wasSingle) {
@@ -1411,9 +1756,6 @@ class _WorkspacePageState extends State<WorkspacePage> {
       _lastPinchDist = _pinchDist();
       return;
     }
-    final heldMs = _downTime == null
-        ? 0
-        : DateTime.now().difference(_downTime!).inMilliseconds;
     if (_dragNoteId != null && _dragMoved) {
       // Drop: reparent to target, or to root when dropped on empty canvas.
       final id = _dragNoteId!;
@@ -1436,8 +1778,8 @@ class _WorkspacePageState extends State<WorkspacePage> {
       });
     } else if (!_dragMoved) {
       final node = _notes.where((n) => n.id == _downNoteId).firstOrNull;
-      if (node != null && heldMs > 450) {
-        _nodeMenu(node);
+      if (_longPressFired) {
+        _longPressFired = false;
       } else if (node != null) {
         setState(() => _selectedNoteId = node.id);
         if (node.page != null) _pdf.goToPage(pageNumber: node.page!);
@@ -1692,9 +2034,12 @@ class _WorkspacePageState extends State<WorkspacePage> {
 }
 
 class _HighlightPainter extends CustomPainter {
-  _HighlightPainter(this.rects, this.selectedNoteId);
+  _HighlightPainter(this.rects, this.selectedNoteId,
+      {this.flashRect, this.flashOn = true});
   final List<({Rect rect, int noteId, int color})> rects;
   final int? selectedNoteId;
+  final Rect? flashRect;
+  final bool flashOn;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1714,30 +2059,70 @@ class _HighlightPainter extends CustomPainter {
         );
       }
     }
+    final f = flashRect;
+    if (f != null) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(f.inflate(2), const Radius.circular(4)),
+        Paint()
+          ..color = const Color(0xFFF5A524).withValues(alpha: flashOn ? 0.55 : 0.15),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(f.inflate(2), const Radius.circular(4)),
+        Paint()
+          ..color = const Color(0xFFF5A524)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+    }
   }
 
   @override
-  bool shouldRepaint(_HighlightPainter old) =>
-      old.rects.length != rects.length || old.selectedNoteId != selectedNoteId;
+  bool shouldRepaint(_HighlightPainter old) => true;
 }
 
 class _PenPreviewPainter extends CustomPainter {
-  _PenPreviewPainter(this.rects);
+  _PenPreviewPainter(this.rects,
+      {this.color = 0xFF0B6FE0,
+      this.shapeScreen = const [],
+      this.shapeIsRect = false});
   final List<Rect> rects;
+  final int color;
+  final List<Offset> shapeScreen;
+  final bool shapeIsRect;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()..color = const Color(0xFF0B6FE0).withValues(alpha: 0.28);
+    final paint = Paint()..color = Color(color).withValues(alpha: 0.30);
     for (final r in rects) {
       canvas.drawRRect(
         RRect.fromRectAndRadius(r.inflate(1), const Radius.circular(3)),
         paint,
       );
     }
+    if (shapeScreen.length >= 2) {
+      final stroke = Paint()
+        ..color = Color(color)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6;
+      final fill = Paint()..color = Color(color).withValues(alpha: 0.12);
+      if (shapeIsRect) {
+        final rect = Rect.fromPoints(shapeScreen.first, shapeScreen.last);
+        canvas.drawRect(rect, fill);
+        canvas.drawRect(rect, stroke);
+      } else {
+        final path = Path()..moveTo(shapeScreen.first.dx, shapeScreen.first.dy);
+        for (final pt in shapeScreen.skip(1)) {
+          path.lineTo(pt.dx, pt.dy);
+        }
+        path.close();
+        canvas.drawPath(path, fill);
+        canvas.drawPath(path, stroke);
+      }
+    }
   }
 
   @override
-  bool shouldRepaint(_PenPreviewPainter old) => old.rects.length != rects.length;
+  bool shouldRepaint(_PenPreviewPainter old) => true;
 }
 
 class _MindCanvasPainter extends CustomPainter {
@@ -1837,6 +2222,15 @@ class _MindCanvasPainter extends CustomPainter {
         RRect.fromRectAndRadius(barRect, const Radius.circular(2)),
         Paint()..color = Color(n.color),
       );
+      if (n.imagePath != null) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(rect.right - 26, rect.top + 6, 18, 14),
+            const Radius.circular(3),
+          ),
+          Paint()..color = Color(n.color).withValues(alpha: 0.35),
+        );
+      }
       if (scale > 0.3) {
         final tp = textCache.putIfAbsent('${n.id}:${n.title}', () {
           return TextPainter(
