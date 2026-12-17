@@ -6,7 +6,17 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:pdfrx/pdfrx.dart';
 
-void main() => runApp(const ClipNoteApp());
+import 'self_test.dart';
+import 'spike_log.dart';
+
+void main() {
+  FlutterError.onError = (details) {
+    SpikeLog.log('flutter-error', '${details.exception}\n${details.stack}');
+    FlutterError.presentError(details);
+  };
+  SpikeLog.log('app', 'ClipNote spike started');
+  runApp(const ClipNoteApp());
+}
 
 const kAccent = Color(0xFF0057FF);
 
@@ -48,7 +58,7 @@ class _SpikeHomeState extends State<SpikeHome> {
       ),
       body: IndexedStack(
         index: _tab,
-        children: const [PdfSpike(), InkSpike(), MindSpike()],
+        children: const [PdfSpike(), InkSpike(), MindSpike(), SelfTestSpike()],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
@@ -57,6 +67,7 @@ class _SpikeHomeState extends State<SpikeHome> {
           NavigationDestination(icon: Icon(Icons.picture_as_pdf_outlined), label: 'PDF 摘录'),
           NavigationDestination(icon: Icon(Icons.draw_outlined), label: '手写'),
           NavigationDestination(icon: Icon(Icons.account_tree_outlined), label: '脑图 5000'),
+          NavigationDestination(icon: Icon(Icons.fact_check_outlined), label: '自测'),
         ],
       ),
     );
@@ -162,6 +173,7 @@ class _PdfSpikeState extends State<PdfSpike> {
         '(${b.right.toStringAsFixed(1)},${b.bottom.toStringAsFixed(1)})',
       );
     }
+    SpikeLog.log('pdf', 'selection ${text.length} chars ${ranges.length} ranges');
     if (mounted) setState(() => _selectionInfo = buf.toString().trim());
   }
 
@@ -201,6 +213,7 @@ class _PdfSpikeState extends State<PdfSpike> {
                       final ms = _pickTime == null
                           ? -1
                           : DateTime.now().difference(_pickTime!).inMilliseconds;
+                      SpikeLog.log('pdf', 'load succeeded=$succeeded ${ms}ms path=$_path');
                       setState(() => _status = succeeded ? '加载完成 ${ms}ms' : '加载失败');
                     },
                   ),
@@ -304,6 +317,12 @@ class _InkSpikeState extends State<InkSpike> {
   }
 
   void _up(PointerEvent e) {
+    if (e.pointer == _activePointer && _current != null) {
+      SpikeLog.log('ink',
+          'stroke end kind=${e.kind.name} points=${_current!.length} '
+          'samplingHz=${_samplingHz.toStringAsFixed(0)} pressureMax=${_pressureMax.toStringAsFixed(3)} '
+          'tiltDeg=${(_tilt * 180 / math.pi).toStringAsFixed(0)} buttons=$_buttons');
+    }
     if (e.pointer == _activePointer) {
       _activePointer = null;
       _current = null;
@@ -504,6 +523,7 @@ class _MindSpikeState extends State<MindSpike> with SingleTickerProviderStateMix
                     onSelected: (_) => setState(() {
                       _count = c;
                       _build(c);
+                      SpikeLog.log('mind', 'node count=$c');
                     }),
                   ),
                 ),
