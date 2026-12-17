@@ -9,6 +9,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'data.dart';
+import 'ink.dart';
 import 'spike_log.dart';
 
 enum MindLayout { right, left, both }
@@ -69,6 +70,22 @@ class _WorkspacePageState extends State<WorkspacePage> {
   Offset? _downPos;
   int? _downNoteId;
 
+  // Ink layer
+  InkTool _inkTool = InkTool.select;
+  int _inkColor = 0xFF1C2733;
+  double _inkWidth = 3;
+  List<InkStroke> _strokes = [];
+  List<List<double>> _curPoints = [];
+  String? _curSurface;
+  int? _curPage;
+  List<Offset> _curScreen = [];
+  List<Offset> _lasso = [];
+  String? _lassoSurface;
+  Set<int> _lassoSelected = {};
+  Offset? _lassoDragLast;
+  bool _stylusSeen = false;
+  final _inkUndo = <void Function()>[];
+
   static const _nodeW = 228.0;
   static const _nodeH = 46.0;
 
@@ -77,6 +94,8 @@ class _WorkspacePageState extends State<WorkspacePage> {
     super.initState();
     _currentPage = widget.book.lastPage;
     widget.store.touchBook(widget.book.id);
+    _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
     _reload();
   }
 
@@ -336,6 +355,14 @@ class _WorkspacePageState extends State<WorkspacePage> {
 
   // ---------- highlight overlay ----------
   List<({Rect rect, int noteId, int color})> _highlightRects() {
+    try {
+      return _highlightRectsInner();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  List<({Rect rect, int noteId, int color})> _highlightRectsInner() {
     if (!_pdf.isReady) return const [];
     final out = <({Rect rect, int noteId, int color})>[];
     for (final n in _notes) {
@@ -379,6 +406,21 @@ class _WorkspacePageState extends State<WorkspacePage> {
             style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
         actions: [
           IconButton(
+            tooltip: '大纲',
+            onPressed: _showOutline,
+            icon: const Icon(Icons.list_alt_outlined),
+          ),
+          IconButton(
+            tooltip: '全文搜索',
+            onPressed: _showSearch,
+            icon: const Icon(Icons.search),
+          ),
+          IconButton(
+            tooltip: '跳到页',
+            onPressed: _showPageJump,
+            icon: const Icon(Icons.find_in_page_outlined),
+          ),
+          IconButton(
             tooltip: '撤销',
             onPressed: _undoStack.isEmpty ? null : _undo,
             icon: const Icon(Icons.undo),
@@ -394,7 +436,9 @@ class _WorkspacePageState extends State<WorkspacePage> {
           ),
         ],
       ),
-      body: LayoutBuilder(
+      body: Stack(
+        children: [
+          LayoutBuilder(
         builder: (context, constraints) {
           final docWidth = constraints.maxWidth * _ratio;
           return Row(
@@ -425,6 +469,14 @@ class _WorkspacePageState extends State<WorkspacePage> {
             ],
           );
         },
+          ),
+          Positioned(
+            right: 12,
+            top: 0,
+            bottom: 0,
+            child: Center(child: _inkToolbar()),
+          ),
+        ],
       ),
     );
   }
@@ -476,6 +528,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
             },
           ),
         ),
+        if (_inkActive) _inkOverlay('doc') else _inkDisplay('doc'),
         Positioned(
           left: 14,
           top: 14,
@@ -585,6 +638,542 @@ class _WorkspacePageState extends State<WorkspacePage> {
     );
   }
 
+  // ---------- ink layer ----------
+  bool get _inkActive => _inkTool != InkTool.select && !_excerptMode;
+
+  PdfDocument? _meta;
+
+  Future<PdfDocument?> _metaDoc() async {
+    _meta ??= await PdfDocument.openFile(widget.book.path);
+    return _meta;
+  }
+
+  List<({InkStroke stroke, List<Offset> pts})> _docStrokesMapped() {
+    if (!_pdf.isReady || _meta == null) return const [];
+    final out = <({InkStroke stroke, List<Offset> pts})>[];
+    for (final st in _strokes.where((s) => s.surface == 'doc')) {
+      if (st.page == null || st.page! < 1 || st.page! > _meta!.pages.length) continue;
+      final page = _meta!.pages[st.page! - 1];
+      final pts = <Offset>[];
+      for (final p in st.points) {
+        final rect = _pdf.calcRectForRectInsidePage(
+          pageNumber: st.page!,
+          rect: PdfRect(p[0] * page.width, p[1] * page.height, p[0] * page.width, p[1] * page.height),
+        );
+        pts.add(MatrixUtils.transformRect(_pdf.value, rect).center);
+      }
+      out.add((stroke: st, pts: pts));
+    }
+    return out;
+  }
+
+  List<({InkStroke stroke, List<Offset> pts})> _mindStrokesMapped() {
+    return [
+      for (final st in _strokes.where((s) => s.surface == 'mind'))
+        (
+          stroke: st,
+          pts: [for (final p in st.points) Offset(p[0], p[1]) * _scale + _offset],
+        ),
+    ];
+  }
+
+  bool _inkPointerOk(PointerEvent e) {
+    if (e.kind == ui.PointerDeviceKind.stylus ||
+        e.kind == ui.PointerDeviceKind.invertedStylus) {
+      _stylusSeen = true;
+      return true;
+    }
+    // Palm rejection: once a stylus is in use, touch does not draw.
+    if (_stylusSeen && e.kind == ui.PointerDeviceKind.touch) return false;
+    return true;
+  }
+
+  void _inkDown(PointerDownEvent e, String surface) {
+    if (!_inkPointerOk(e)) return;
+    if (_inkTool == InkTool.eraser) {
+      _eraseAt(e.localPosition, surface);
+      return;
+    }
+    if (_inkTool == InkTool.lasso) {
+      // Dragging inside an existing selection moves it.
+      if (_lassoSelected.isNotEmpty && _lassoSurface == surface) {
+        _lassoDragLast = e.localPosition;
+        return;
+      }
+      setState(() {
+        _lasso = [e.localPosition];
+        _lassoSurface = surface;
+        _lassoSelected = {};
+      });
+      return;
+    }
+    _curSurface = surface;
+    _curPoints = [];
+    _curScreen = [e.localPosition];
+    _curPage = null;
+    _inkAddPoint(e, surface);
+  }
+
+  void _inkAddPoint(PointerEvent e, String surface) {
+    if (surface == 'doc') {
+      final hit = _pdf.getPdfPageHitTestResult(e.localPosition,
+          useDocumentLayoutCoordinates: false);
+      if (hit == null) return;
+      _curPage ??= hit.page.pageNumber;
+      if (hit.page.pageNumber != _curPage) return;
+      _curPoints.add([
+        hit.offset.x / hit.page.width,
+        hit.offset.y / hit.page.height,
+        e.pressure,
+      ]);
+    } else {
+      final c = _toCanvas(e.localPosition);
+      _curPoints.add([c.dx, c.dy, e.pressure]);
+    }
+    _curScreen.add(e.localPosition);
+    setState(() {});
+  }
+
+  void _inkMove(PointerMoveEvent e, String surface) {
+    if (!_inkPointerOk(e)) return;
+    if (_inkTool == InkTool.eraser) {
+      _eraseAt(e.localPosition, surface);
+      return;
+    }
+    if (_inkTool == InkTool.lasso) {
+      if (_lassoDragLast != null && _lassoSelected.isNotEmpty) {
+        final delta = e.localPosition - _lassoDragLast!;
+        _lassoDragLast = e.localPosition;
+        setState(() {
+          _strokes = [
+            for (final st in _strokes)
+              if (_lassoSelected.contains(st.id))
+                InkStroke(
+                  id: st.id,
+                  bookId: st.bookId,
+                  surface: st.surface,
+                  page: st.page,
+                  tool: st.tool,
+                  color: st.color,
+                  width: st.width,
+                  points: [
+                    for (final p in st.points)
+                      surface == 'mind'
+                          ? [p[0] + delta.dx / _scale, p[1] + delta.dy / _scale, p[2]]
+                          : [p[0] + delta.dx / 800, p[1] - delta.dy / 1100, p[2]],
+                  ],
+                  createdAt: st.createdAt,
+                )
+              else
+                st,
+          ];
+        });
+        return;
+      }
+      setState(() => _lasso = [..._lasso, e.localPosition]);
+      return;
+    }
+    if (_curSurface == surface) _inkAddPoint(e, surface);
+  }
+
+  void _inkUp(PointerEvent e, String surface) {
+    if (_inkTool == InkTool.lasso) {
+      if (_lassoDragLast != null) {
+        _lassoDragLast = null;
+        for (final st in _strokes.where((s) => _lassoSelected.contains(s.id))) {
+          widget.store.updateStrokePoints(st.id, st.points);
+        }
+        return;
+      }
+      if (_lasso.length > 2) {
+        final mapped = surface == 'doc' ? _docStrokesMapped() : _mindStrokesMapped();
+        final selected = <int>{};
+        for (final m in mapped) {
+          final inside =
+              m.pts.where((p) => pointInPolygon(p, _lasso)).length;
+          if (m.pts.isNotEmpty && inside / m.pts.length > 0.5) {
+            selected.add(m.stroke.id);
+          }
+        }
+        setState(() {
+          _lassoSelected = selected;
+          _lasso = [];
+        });
+        if (selected.isNotEmpty) _snack('已套索选中 ${selected.length} 笔，拖动移动，长按工具栏橡皮删除');
+      } else {
+        setState(() => _lasso = []);
+      }
+      return;
+    }
+    if (_curSurface != surface || _curPoints.length < 2) {
+      setState(() {
+        _curPoints = [];
+        _curScreen = [];
+        _curSurface = null;
+      });
+      return;
+    }
+    final stroke = widget.store.addStroke(
+      bookId: widget.book.id,
+      surface: surface,
+      page: surface == 'doc' ? _curPage : null,
+      tool: _inkTool == InkTool.marker ? 'marker' : 'pen',
+      color: _inkColor,
+      width: _inkWidth,
+      points: _curPoints,
+    );
+    _inkUndo.add(() {
+      widget.store.deleteStroke(stroke.id);
+      _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
+    });
+    SpikeLog.log('ink-layer',
+        'stroke surface=$surface page=$_curPage points=${_curPoints.length} tool=${stroke.tool}');
+    setState(() {
+      _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
+      _curPoints = [];
+      _curScreen = [];
+      _curSurface = null;
+    });
+  }
+
+  void _eraseAt(Offset local, String surface) {
+    final mapped = surface == 'doc' ? _docStrokesMapped() : _mindStrokesMapped();
+    // Lasso selection + eraser tap deletes the selection.
+    if (_lassoSelected.isNotEmpty && _lassoSurface == surface) {
+      final removed = _strokes.where((s) => _lassoSelected.contains(s.id)).toList();
+      for (final st in removed) {
+        widget.store.deleteStroke(st.id);
+      }
+      _inkUndo.add(() {
+        for (final st in removed) {
+          widget.store.addStroke(
+            bookId: st.bookId,
+            surface: st.surface,
+            page: st.page,
+            tool: st.tool,
+            color: st.color,
+            width: st.width,
+            points: st.points,
+          );
+        }
+        _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
+      });
+      setState(() {
+        _lassoSelected = {};
+        _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
+      });
+      return;
+    }
+    for (final m in mapped) {
+      if (strokeNearPoint(m.pts, local, 18)) {
+        final st = m.stroke;
+        widget.store.deleteStroke(st.id);
+        _inkUndo.add(() {
+          widget.store.addStroke(
+            bookId: st.bookId,
+            surface: st.surface,
+            page: st.page,
+            tool: st.tool,
+            color: st.color,
+            width: st.width,
+            points: st.points,
+          );
+          _strokes = widget.store.strokesForBook(widget.book.id);
+    _metaDoc().then((_) { if (mounted) setState(() {}); });
+        });
+        setState(() => _strokes = widget.store.strokesForBook(widget.book.id));
+        return;
+      }
+    }
+  }
+
+  Widget _inkOverlay(String surface) {
+    return Positioned.fill(
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (e) => _inkDown(e, surface),
+        onPointerMove: (e) => _inkMove(e, surface),
+        onPointerUp: (e) => _inkUp(e, surface),
+        onPointerCancel: (e) => _inkUp(e, surface),
+        child: ValueListenableBuilder<Matrix4>(
+          valueListenable: _pdf,
+          builder: (context, _, _) => CustomPaint(
+            painter: InkPainter(
+              mapped: surface == 'doc' ? _docStrokesMapped() : _mindStrokesMapped(),
+              currentPoints: _curSurface == surface ? _curScreen : const [],
+              currentColor: _inkColor,
+              currentWidth: _inkWidth,
+              currentTool: _inkTool == InkTool.marker ? 'marker' : 'pen',
+              lassoPolygon: _lassoSurface == surface ? _lasso : const [],
+              selectedIds: _lassoSurface == surface ? _lassoSelected : const {},
+            ),
+            size: Size.infinite,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Read-only ink rendering when ink tools are off (strokes stay visible).
+  Widget _inkDisplay(String surface) {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ValueListenableBuilder<Matrix4>(
+          valueListenable: _pdf,
+          builder: (context, _, _) => CustomPaint(
+            painter: InkPainter(
+              mapped: surface == 'doc' ? _docStrokesMapped() : _mindStrokesMapped(),
+            ),
+            size: Size.infinite,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _inkToolbar() {
+    Widget toolBtn(InkTool tool, IconData icon, String tip) {
+      final selected = _inkTool == tool;
+      return IconButton(
+        tooltip: tip,
+        onPressed: () => setState(() {
+          _inkTool = tool;
+          if (tool != InkTool.select) _excerptMode = false;
+        }),
+        icon: Icon(icon, color: selected ? Colors.white : const Color(0xFF5A6B7A)),
+        style: IconButton.styleFrom(
+          backgroundColor: selected ? const Color(0xFF0B6FE0) : Colors.transparent,
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.95),
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: const [
+          BoxShadow(color: Color(0x220B3A66), blurRadius: 18, offset: Offset(0, 6)),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          toolBtn(InkTool.select, Icons.pan_tool_alt_outlined, '选择/平移'),
+          toolBtn(InkTool.pen, Icons.edit_outlined, '钢笔'),
+          toolBtn(InkTool.marker, Icons.border_color_outlined, '荧光笔'),
+          toolBtn(InkTool.eraser, Icons.cleaning_services_outlined, '橡皮（整笔）'),
+          toolBtn(InkTool.lasso, Icons.gesture_outlined, '套索'),
+          const Divider(height: 14),
+          for (final c in kInkColors)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: InkWell(
+                onTap: () => setState(() => _inkColor = c),
+                child: Container(
+                  width: 22,
+                  height: 22,
+                  decoration: BoxDecoration(
+                    color: Color(c),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: _inkColor == c ? Colors.black54 : Colors.transparent,
+                      width: 2,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          const Divider(height: 14),
+          IconButton(
+            tooltip: '线宽 ${_inkWidth.toStringAsFixed(0)}',
+            onPressed: () => setState(() {
+              _inkWidth = _inkWidth >= 6 ? 1.5 : _inkWidth + 1.5;
+            }),
+            icon: Icon(Icons.line_weight, size: 12 + _inkWidth * 2),
+          ),
+          IconButton(
+            tooltip: '撤销笔画',
+            onPressed: _inkUndo.isEmpty
+                ? null
+                : () => setState(() => _inkUndo.removeLast()()),
+            icon: const Icon(Icons.undo),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------- reading: outline / search / page jump ----------
+  Future<void> _showOutline() async {
+    final doc = await _metaDoc();
+    if (doc == null || !mounted) return;
+    final outline = await doc.loadOutline();
+    if (!mounted) return;
+    final flat = <({String title, int depth, PdfDest? dest})>[];
+    void walk(List<PdfOutlineNode> nodes, int depth) {
+      for (final n in nodes) {
+        flat.add((title: n.title, depth: depth, dest: n.dest));
+        walk(n.children, depth + 1);
+      }
+    }
+
+    walk(outline, 0);
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: flat.isEmpty
+            ? const Padding(
+                padding: EdgeInsets.all(28),
+                child: Text('这本书没有内置大纲'),
+              )
+            : ListView.builder(
+                shrinkWrap: true,
+                itemCount: flat.length,
+                itemBuilder: (context, i) {
+                  final item = flat[i];
+                  return ListTile(
+                    contentPadding: EdgeInsets.only(left: 20.0 + item.depth * 22, right: 20),
+                    title: Text(item.title),
+                    trailing: item.dest == null
+                        ? null
+                        : Text('${item.dest!.pageNumber}',
+                            style: const TextStyle(color: Color(0xFF7A8794))),
+                    onTap: () {
+                      Navigator.pop(context);
+                      if (item.dest != null) {
+                        _pdf.goToDest(item.dest);
+                      }
+                    },
+                  );
+                },
+              ),
+      ),
+    );
+  }
+
+  Future<void> _showPageJump() async {
+    final controller = TextEditingController(text: '$_currentPage');
+    final total = _pdf.isReady ? _pdf.pageCount : 0;
+    final result = await showDialog<int>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('跳到页（共 $total 页）'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(hintText: '页码'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(context, int.tryParse(controller.text.trim())),
+            child: const Text('跳转'),
+          ),
+        ],
+      ),
+    );
+    if (result != null && total > 0) {
+      _pdf.goToPage(pageNumber: result.clamp(1, total));
+    }
+  }
+
+  Future<void> _showSearch() async {
+    final controller = TextEditingController();
+    final results = <({int page, String snippet})>[];
+    var searching = false;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: controller,
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                          hintText: '全文搜索',
+                          prefixIcon: Icon(Icons.search),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.all(Radius.circular(999)),
+                          ),
+                        ),
+                        onSubmitted: (_) async {
+                          final q = controller.text.trim();
+                          if (q.isEmpty) return;
+                          setSheet(() {
+                            searching = true;
+                            results.clear();
+                          });
+                          final doc = await _metaDoc();
+                          if (doc != null) {
+                            for (var i = 0; i < doc.pages.length && results.length < 100; i++) {
+                              final t = await doc.pages[i].loadText();
+                              if (t == null) continue;
+                              var from = 0;
+                              while (results.length < 100) {
+                                final idx = t.fullText.indexOf(q, from);
+                                if (idx < 0) break;
+                                final s = math.max(0, idx - 18);
+                                final e = math.min(t.fullText.length, idx + q.length + 18);
+                                results.add((
+                                  page: i + 1,
+                                  snippet: t.fullText
+                                      .substring(s, e)
+                                      .replaceAll('\n', ' '),
+                                ));
+                                from = idx + q.length;
+                              }
+                            }
+                          }
+                          SpikeLog.log('search', 'q=$q hits=${results.length}');
+                          setSheet(() => searching = false);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                if (searching) const LinearProgressIndicator(),
+                if (!searching && results.isNotEmpty)
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: results.length,
+                      itemBuilder: (context, i) {
+                        final r = results[i];
+                        return ListTile(
+                          leading: Chip(label: Text('${r.page}')),
+                          title: Text(r.snippet, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          onTap: () {
+                            Navigator.pop(context);
+                            _pdf.goToPage(pageNumber: r.page);
+                          },
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   // ---------- mind pane ----------
   Widget _mindPane() {
     final layout = _layout();
@@ -619,9 +1208,11 @@ class _WorkspacePageState extends State<WorkspacePage> {
           ),
         ),
         Expanded(
-          child: Listener(
-            behavior: HitTestBehavior.opaque,
-            onPointerDown: (e) => _mindDown(e, layout),
+          child: Stack(
+            children: [
+              Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: (e) => _mindDown(e, layout),
             onPointerMove: (e) => _mindMove(e, layout),
             onPointerUp: (e) => _mindUp(e, layout),
             onPointerCancel: (e) => _mindUp(e, layout),
@@ -654,6 +1245,9 @@ class _WorkspacePageState extends State<WorkspacePage> {
                       size: Size.infinite,
                     ),
             ),
+              ),
+              if (_inkActive) _inkOverlay('mind') else _inkDisplay('mind'),
+            ],
           ),
         ),
       ],
