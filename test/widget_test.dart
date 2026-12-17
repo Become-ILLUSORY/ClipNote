@@ -9,8 +9,8 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(const ClipNoteApp());
     expect(find.text('主页'), findsOneWidget);
-    expect(find.text('手写笔记'), findsOneWidget);
-    expect(find.text('脑图'), findsOneWidget);
+    expect(find.text('复习'), findsOneWidget);
+    expect(find.text('手写'), findsOneWidget);
     expect(find.text('自测'), findsOneWidget);
   });
 }

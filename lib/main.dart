@@ -7,6 +7,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import 'library.dart';
+import 'review.dart';
 import 'self_test.dart';
 import 'spike_log.dart';
 
@@ -75,11 +76,11 @@ class _SpikeHomeState extends State<SpikeHome> {
   int _tab = 0;
   static const _items = [
     (Icons.home_outlined, '主页'),
-    (Icons.draw_outlined, '手写笔记'),
-    (Icons.account_tree_outlined, '脑图'),
+    (Icons.style_outlined, '复习'),
+    (Icons.draw_outlined, '手写'),
     (Icons.fact_check_outlined, '自测'),
   ];
-  static const _titles = ['今天从哪里开始？', '手写笔记', '脑图', '自动化自测'];
+  static const _titles = ['今天从哪里开始？', '间隔复习', '手写', '自动化自测'];
 
   @override
   Widget build(BuildContext context) {
@@ -184,7 +185,7 @@ class _SpikeHomeState extends State<SpikeHome> {
                 Expanded(
                   child: IndexedStack(
                     index: _tab,
-                    children: const [LibraryPage(), InkSpike(), MindSpike(), SelfTestSpike()],
+                    children: const [LibraryPage(), ReviewPage(), InkSpike(), SelfTestSpike()],
                   ),
                 ),
               ],

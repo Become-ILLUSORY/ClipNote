@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import 'fsrs.dart';
+
 class Book {
   Book({
     required this.id,
@@ -136,6 +138,17 @@ class ClipStore {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cards(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        note_id INTEGER NOT NULL UNIQUE REFERENCES notes(id),
+        stability REAL NOT NULL DEFAULT 0,
+        difficulty REAL NOT NULL DEFAULT 0,
+        reps INTEGER NOT NULL DEFAULT 0,
+        lapses INTEGER NOT NULL DEFAULT 0,
+        state INTEGER NOT NULL DEFAULT 0,
+        due_at INTEGER NOT NULL DEFAULT 0,
+        last_review_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS strokes(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -417,4 +430,75 @@ class ClipStore {
         'UPDATE strokes SET points_json = ? WHERE id = ?',
         [jsonEncode(points), id],
       );
+}
+
+class ReviewCard {
+  ReviewCard({
+    required this.id,
+    required this.note,
+    required this.bookTitle,
+    required this.fsrs,
+  });
+  final int id;
+  final NoteNode note;
+  final String bookTitle;
+  final FsrsState fsrs;
+}
+
+extension ClipStoreCards on ClipStore {
+  List<ReviewCard> dueCards({int limit = 50}) {
+    _db.execute('INSERT OR IGNORE INTO cards(note_id) SELECT id FROM notes');
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rows = _db.select(
+      'SELECT c.*, n.book_id, n.parent_id, n.title, n.page, n.bounds_json, '
+      'n.created_at AS note_created, n.color, n.folded, b.title AS book_title '
+      'FROM cards c JOIN notes n ON n.id = c.note_id '
+      'JOIN books b ON b.id = n.book_id '
+      'WHERE c.due_at <= ? ORDER BY c.due_at LIMIT ?',
+      [now, limit],
+    );
+    return [
+      for (final r in rows)
+        ReviewCard(
+          id: r['id'] as int,
+          bookTitle: r['book_title'] as String,
+          note: NoteNode(
+            id: r['note_id'] as int,
+            bookId: r['book_id'] as int,
+            parentId: r['parent_id'] as int?,
+            title: r['title'] as String,
+            page: r['page'] as int?,
+            boundsJson: r['bounds_json'] as String?,
+            createdAt: r['note_created'] as int,
+            color: (r['color'] as int?) ?? 0xFF0B6FE0,
+            folded: ((r['folded'] as int?) ?? 0) != 0,
+          ),
+          fsrs: FsrsState(
+            stability: (r['stability'] as num).toDouble(),
+            difficulty: (r['difficulty'] as num).toDouble(),
+            reps: r['reps'] as int,
+            lapses: r['lapses'] as int,
+            state: r['state'] as int,
+            dueAt: r['due_at'] as int,
+            lastReviewAt: r['last_review_at'] as int,
+          ),
+        ),
+    ];
+  }
+
+  int dueCount() {
+    _db.execute('INSERT OR IGNORE INTO cards(note_id) SELECT id FROM notes');
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _db
+        .select('SELECT COUNT(*) c FROM cards WHERE due_at <= ?', [now])
+        .first['c'] as int;
+  }
+
+  void saveCard(ReviewCard card) {
+    final f = card.fsrs;
+    _db.execute(
+      'UPDATE cards SET stability=?, difficulty=?, reps=?, lapses=?, state=?, due_at=?, last_review_at=? WHERE id=?',
+      [f.stability, f.difficulty, f.reps, f.lapses, f.state, f.dueAt, f.lastReviewAt, card.id],
+    );
+  }
 }
