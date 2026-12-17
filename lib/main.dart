@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import 'library.dart';
 import 'self_test.dart';
 import 'spike_log.dart';
 
@@ -183,7 +184,7 @@ class _SpikeHomeState extends State<SpikeHome> {
                 Expanded(
                   child: IndexedStack(
                     index: _tab,
-                    children: const [PdfSpike(), InkSpike(), MindSpike(), SelfTestSpike()],
+                    children: const [LibraryPage(), InkSpike(), MindSpike(), SelfTestSpike()],
                   ),
                 ),
               ],
