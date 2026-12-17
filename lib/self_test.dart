@@ -1,9 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import 'spike_log.dart';
@@ -16,7 +17,8 @@ class _Result {
   final int ms;
 }
 
-/// Automated on-device self tests: device, PDF engine, layout, ink math, paint.
+/// Automated on-device benchmarks against real paths: the user's own PDF,
+/// real frame timings under animated canvas load, memory, render timings.
 /// Every result is written to SpikeLog so one export captures the whole run.
 class SelfTestSpike extends StatefulWidget {
   const SelfTestSpike({super.key});
@@ -24,9 +26,24 @@ class SelfTestSpike extends StatefulWidget {
   State<SelfTestSpike> createState() => _SelfTestSpikeState();
 }
 
-class _SelfTestSpikeState extends State<SelfTestSpike> {
+class _SelfTestSpikeState extends State<SelfTestSpike>
+    with SingleTickerProviderStateMixin {
   final _results = <_Result>[];
   bool _running = false;
+  late final AnimationController _probe;
+  bool _probing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _probe = AnimationController(vsync: this, duration: const Duration(seconds: 3));
+  }
+
+  @override
+  void dispose() {
+    _probe.dispose();
+    super.dispose();
+  }
 
   Future<void> _run(String name, Future<String> Function() body) async {
     final sw = Stopwatch()..start();
@@ -43,6 +60,10 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
     if (mounted) setState(() {});
   }
 
+  String _pct(List<double> sorted, double p) =>
+      sorted[math.min(sorted.length - 1, (sorted.length * p).floor())]
+          .toStringAsFixed(1);
+
   Future<void> _runAll() async {
     setState(() {
       _running = true;
@@ -50,79 +71,137 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
     });
     SpikeLog.log('selftest', '=== run started ===');
 
-    await _run('设备与屏幕', () async {
+    await _run('设备/屏幕/内存', () async {
       final view = View.of(context);
       final size = view.physicalSize;
+      final rssMb = ProcessInfo.currentRss / 1024 / 1024;
       return 'refresh=${view.display.refreshRate.toStringAsFixed(1)}Hz '
           'physical=${size.width.toInt()}x${size.height.toInt()} '
-          'dpr=${view.devicePixelRatio} platform=${Platform.operatingSystem} '
+          'dpr=${view.devicePixelRatio} rss=${rssMb.toStringAsFixed(0)}MB '
           '${Platform.operatingSystemVersion}';
     });
 
-    await _run('PDF 引擎：生成/打开/取字/坐标', () async {
-      final dir = await getTemporaryDirectory();
-      final file = File('${dir.path}/clipnote-selftest.pdf');
-      await file.writeAsBytes(_makePdf(pages: 3));
-      final doc = await PdfDocument.openFile(file.path);
+    await _run('真实 PDF：打开/页数/取字/中文占比', () async {
+      final path = SpikeState.lastPdfPath;
+      if (path == null || !File(path).existsSync()) {
+        throw '还没在主页选过 PDF，先去选一个真实文件再跑';
+      }
+      final sw = Stopwatch()..start();
+      final doc = await PdfDocument.openFile(path);
+      final openMs = sw.elapsedMilliseconds;
       try {
-        if (doc.pages.length != 3) throw 'pages=${doc.pages.length} != 3';
-        final text = await doc.pages.first.loadText();
-        if (text == null) throw 'loadText returned null';
-        if (!text.fullText.contains('ClipNote')) {
-          throw 'text missing marker: ${text.fullText.substring(0, math.min(60, text.fullText.length))}';
+        final pages = doc.pages.length;
+        var chars = 0, cjk = 0, rects = 0;
+        final sample = math.min(pages, 5);
+        final textSw = Stopwatch()..start();
+        for (var i = 0; i < sample; i++) {
+          final t = await doc.pages[i].loadText();
+          if (t == null) continue;
+          chars += t.fullText.length;
+          rects += t.charRects.length;
+          cjk += t.fullText.runes
+              .where((r) => r >= 0x4E00 && r <= 0x9FFF)
+              .length;
         }
-        if (text.charRects.length < text.fullText.length * 0.8) {
-          throw 'charRects=${text.charRects.length} vs chars=${text.fullText.length}';
-        }
-        final r = text.charRects.first;
-        return 'pages=3 chars=${text.fullText.length} charRects=${text.charRects.length} '
-            'firstRect=(${r.left.toStringAsFixed(1)},${r.top.toStringAsFixed(1)})-'
-            '(${r.right.toStringAsFixed(1)},${r.bottom.toStringAsFixed(1)})';
+        final fileMb = File(path).lengthSync() / 1024 / 1024;
+        return 'file=${fileMb.toStringAsFixed(1)}MB pages=$pages open=${openMs}ms '
+            'samplePages=$sample chars=$chars cjk=${chars == 0 ? 0 : (cjk * 100 ~/ chars)}% '
+            'charRects=$rects textMs=${textSw.elapsedMilliseconds}';
       } finally {
         await doc.dispose();
       }
     });
 
-    for (final count in [5000, 10000]) {
-      await _run('脑图布局 $count 节点', () async {
-        final pos = _layoutBench(count);
-        return 'nodes=$count maxX=${pos.$1.toStringAsFixed(0)} maxY=${pos.$2.toStringAsFixed(0)}';
-      });
-    }
+    await _run('真实 PDF：页面渲染 1200px / 2400px', () async {
+      final path = SpikeState.lastPdfPath;
+      if (path == null || !File(path).existsSync()) throw '无真实 PDF';
+      final doc = await PdfDocument.openFile(path);
+      try {
+        final page = doc.pages.first;
+        Future<int> renderAt(double w) async {
+          final sw = Stopwatch()..start();
+          final img = await page.render(
+            fullWidth: w,
+            fullHeight: w * page.height / page.width,
+          );
+          final ms = sw.elapsedMilliseconds;
+          img?.dispose();
+          return ms;
+        }
 
-    await _run('墨迹数学 10000 点平滑+线宽', () async {
-      var acc = 0.0;
-      var prev = const Offset(0, 0);
-      for (var i = 0; i < 10000; i++) {
-        final p = Offset(i * 0.5, math.sin(i / 50) * 100);
-        final pressure = 0.5 + 0.5 * math.sin(i / 200);
-        final smoothed = Offset(
-          prev.dx + (p.dx - prev.dx) * 0.6,
-          prev.dy + (p.dy - prev.dy) * 0.6,
-        );
-        acc += (smoothed - prev).distance * (1.0 + 5.0 * pressure);
-        prev = smoothed;
+        final a = await renderAt(1200);
+        final b = await renderAt(2400);
+        final c = await renderAt(2400);
+        return 'page=${page.width.toStringAsFixed(0)}x${page.height.toStringAsFixed(0)}pt '
+            'render1200=${a}ms render2400=${b}ms render2400again=${c}ms';
+      } finally {
+        await doc.dispose();
       }
-      return 'checksum=${acc.toStringAsFixed(1)}';
     });
 
-    await _run('画布绘制 5000 节点（离屏）', () async {
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      final paint = Paint()..color = Colors.white;
-      final border = Paint()
-        ..color = const Color(0xFFD5DCEF)
-        ..style = PaintingStyle.stroke;
-      var drawn = 0;
-      for (var i = 0; i < 5000; i++) {
-        final rect = Rect.fromLTWH((i % 50) * 280.0, (i ~/ 50) * 54.0, 220, 40);
-        if (!rect.overlaps(const Rect.fromLTWH(0, 0, 3392, 2400))) continue;
-        canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(8)), paint);
-        canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(8)), border);
-        drawn++;
+    await _run('脑图布局 5000/10000（5 次中位数）', () async {
+      int medianMs(int count) {
+        final times = <int>[];
+        for (var i = 0; i < 5; i++) {
+          final sw = Stopwatch()..start();
+          _layoutBench(count);
+          times.add(sw.elapsedMilliseconds);
+        }
+        times.sort();
+        return times[2];
       }
-      recorder.endRecording().dispose();
-      return 'visibleDrawn=$drawn/5000';
+
+      return 'layout5000=${medianMs(5000)}ms layout10000=${medianMs(10000)}ms';
+    });
+
+    await _run('画布帧时：5000 节点动画平移 3 秒', () async {
+      final spans = <double>[];
+      void onTimings(List<FrameTiming> timings) {
+        for (final t in timings) {
+          spans.add(t.totalSpan.inMicroseconds / 1000.0);
+        }
+      }
+
+      SchedulerBinding.instance.addTimingsCallback(onTimings);
+      setState(() => _probing = true);
+      _probe.reset();
+      await _probe.forward();
+      setState(() => _probing = false);
+      SchedulerBinding.instance.removeTimingsCallback(onTimings);
+      if (spans.length < 30) throw '只采到 ${spans.length} 帧';
+      final sorted = [...spans]..sort();
+      final avg = spans.reduce((a, b) => a + b) / spans.length;
+      final jank16 = spans.where((s) => s > 16.7).length;
+      final jank33 = spans.where((s) => s > 33.3).length;
+      return 'frames=${spans.length} fps=${(1000 / avg).toStringAsFixed(0)} '
+          'p50=${_pct(sorted, 0.5)}ms p95=${_pct(sorted, 0.95)}ms '
+          'worst=${sorted.last.toStringAsFixed(1)}ms '
+          'jank>16.7ms=$jank16 jank>33ms=$jank33';
+    });
+
+    await _run('墨迹管线：250Hz 输入按帧批处理', () async {
+      // Simulate 10s of 250Hz stylus input processed in 120fps frame batches:
+      // smoothing + width + path building must fit in the frame budget.
+      final frameTimes = <double>[];
+      var prev = const Offset(0, 0);
+      var i = 0;
+      for (var frame = 0; frame < 600; frame++) {
+        final sw = Stopwatch()..start();
+        final path = Path();
+        for (var k = 0; k < 2; k++, i++) {
+          final p = Offset(i * 0.5, math.sin(i / 50) * 100);
+          final smoothed = Offset(
+            prev.dx + (p.dx - prev.dx) * 0.6,
+            prev.dy + (p.dy - prev.dy) * 0.6,
+          );
+          path.lineTo(smoothed.dx, smoothed.dy);
+          prev = smoothed;
+        }
+        frameTimes.add(sw.elapsedMicroseconds / 1000.0);
+      }
+      frameTimes.sort();
+      return 'perFrame p50=${_pct(frameTimes, 0.5)}ms p95=${_pct(frameTimes, 0.95)}ms '
+          'worst=${frameTimes.last.toStringAsFixed(2)}ms (预算 8.3ms@120Hz)';
     });
 
     SpikeLog.log('selftest', '=== run finished: '
@@ -130,7 +209,6 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
     setState(() => _running = false);
   }
 
-  /// Deterministic tree + tidy layout, returns (maxX, maxY).
   (double, double) _layoutBench(int count) {
     final rnd = math.Random(42);
     final parents = <int>[-1];
@@ -165,57 +243,7 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
     }
 
     layout(0);
-    return (
-      depth.reduce(math.max) * 280.0,
-      ys.reduce(math.max),
-    );
-  }
-
-  /// Minimal valid PDF with extractable text, built byte-exact with xref.
-  List<int> _makePdf({required int pages}) {
-    final objects = <String>[];
-    // 1 catalog, 2 pages, 3 font, then per page: page obj + content obj
-    final pageObjIds = [for (var i = 0; i < pages; i++) 4 + i * 2];
-    objects.add('<< /Type /Catalog /Pages 2 0 R >>');
-    objects.add(
-      '<< /Type /Pages /Kids [${pageObjIds.map((id) => '$id 0 R').join(' ')}] /Count $pages >>',
-    );
-    objects.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-    for (var i = 0; i < pages; i++) {
-      final contentId = 5 + i * 2;
-      objects.add(
-        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
-        '/Contents $contentId 0 R /Resources << /Font << /F1 3 0 R >> >> >>',
-      );
-      final lines = [
-        'ClipNote spike page ${i + 1}',
-        'excerpt geometry test 0123456789',
-        'The quick brown fox jumps over the lazy dog.',
-      ];
-      final stream = StringBuffer('BT /F1 18 Tf 56 760 Td 28 TL ');
-      for (final line in lines) {
-        stream.write('($line) Tj T* ');
-      }
-      stream.write('ET');
-      final s = stream.toString();
-      objects.add('<< /Length ${s.length} >>\nstream\n$s\nendstream');
-    }
-
-    final out = StringBuffer('%PDF-1.4\n');
-    final offsets = <int>[];
-    for (var i = 0; i < objects.length; i++) {
-      offsets.add(out.length);
-      out.write('${i + 1} 0 obj\n${objects[i]}\nendobj\n');
-    }
-    final xrefPos = out.length;
-    out.write('xref\n0 ${objects.length + 1}\n0000000000 65535 f \n');
-    for (final off in offsets) {
-      out.write('${off.toString().padLeft(10, '0')} 00000 n \n');
-    }
-    out.write(
-      'trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n$xrefPos\n%%EOF',
-    );
-    return out.toString().codeUnits;
+    return (depth.reduce(math.max) * 280.0, ys.reduce(math.max));
   }
 
   @override
@@ -253,9 +281,22 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
             ],
           ),
         ),
+        if (_probing)
+          SizedBox(
+            height: 220,
+            child: AnimatedBuilder(
+              animation: _probe,
+              builder: (context, _) => CustomPaint(
+                painter: _ProbePainter(_probe.value),
+                size: Size.infinite,
+              ),
+            ),
+          ),
         Expanded(
           child: _results.isEmpty
-              ? const Center(child: Text('Spike 4：自动化自测（设备/PDF引擎/布局/墨迹/绘制），结果自动进日志'))
+              ? const Center(
+                  child: Text('先在主页选一个真实 PDF，再跑自测：真实文件取字/渲染、画布帧时分位数、内存'),
+                )
               : ListView.builder(
                   itemCount: _results.length,
                   itemBuilder: (context, i) {
@@ -274,4 +315,51 @@ class _SelfTestSpikeState extends State<SelfTestSpike> {
       ],
     );
   }
+}
+
+/// Paints 5000 culled nodes with text while panning — the frame probe load.
+class _ProbePainter extends CustomPainter {
+  _ProbePainter(this.t);
+  final double t;
+  final _cache = <int, TextPainter>{};
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.translate(40 - t * 2600, 20 - math.sin(t * math.pi * 2) * 500);
+    canvas.scale(0.6);
+    final view = Rect.fromLTWH(
+      (t * 2600 - 40) / 0.6,
+      (math.sin(t * math.pi * 2) * 500 - 20) / 0.6,
+      size.width / 0.6,
+      size.height / 0.6,
+    ).inflate(300);
+    final fill = Paint()..color = Colors.white;
+    final border = Paint()
+      ..color = const Color(0xFFD9E4F0)
+      ..style = PaintingStyle.stroke;
+    for (var i = 0; i < 5000; i++) {
+      final rect = Rect.fromLTWH((i % 8) * 280.0, (i ~/ 8) * 54.0, 220, 40);
+      if (!rect.overlaps(view)) continue;
+      final rr = RRect.fromRectAndRadius(rect, const Radius.circular(8));
+      canvas.drawRRect(rr, fill);
+      canvas.drawRRect(rr, border);
+      final tp = _cache.putIfAbsent(i, () {
+        return TextPainter(
+          text: TextSpan(
+            text: '节点 $i · 摘录标题示例',
+            style: const TextStyle(fontSize: 14, color: Color(0xFF1C2733)),
+          ),
+          textDirection: ui.TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: 204);
+      });
+      tp.paint(canvas, rect.topLeft + const Offset(8, 11));
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_ProbePainter old) => old.t != t;
 }

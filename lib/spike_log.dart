@@ -44,3 +44,8 @@ class SpikeLog {
     return null;
   }
 }
+
+/// Shared spike state (e.g. last picked PDF so self tests can use real files).
+class SpikeState {
+  static String? lastPdfPath;
+}

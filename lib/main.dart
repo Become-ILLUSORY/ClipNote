@@ -268,6 +268,7 @@ class _PdfSpikeState extends State<PdfSpike> {
     );
     final path = file?.path;
     if (path == null) return;
+    SpikeState.lastPdfPath = path;
     setState(() {
       _path = path;
       _pickTime = DateTime.now();
