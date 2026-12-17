@@ -48,6 +48,10 @@ class _WorkspacePageState extends State<WorkspacePage> {
   int? _penStart;
   int? _penEnd;
   final _pageTextCache = <int, PdfPageRawText?>{};
+  int? _penPointer;
+  final _touchPointers = <int, Offset>{};
+  String? _lastExcerptKey;
+  DateTime? _lastExcerptAt;
 
   // Mind canvas
   MindLayout _layoutMode = MindLayout.right;
@@ -187,7 +191,19 @@ class _WorkspacePageState extends State<WorkspacePage> {
     return best < 0 ? null : best;
   }
 
-  Future<void> _penDown(Offset local) async {
+  bool _isPen(PointerEvent e) =>
+      e.kind == ui.PointerDeviceKind.stylus ||
+      e.kind == ui.PointerDeviceKind.invertedStylus;
+
+  Future<void> _penDown(PointerDownEvent e) async {
+    if (!_isPen(e)) {
+      // Finger in excerpt mode pans the document, never selects.
+      _touchPointers[e.pointer] = e.localPosition;
+      return;
+    }
+    if (_penPointer != null) return;
+    _penPointer = e.pointer;
+    final local = e.localPosition;
     final hit = _pdf.getPdfPageHitTestResult(local, useDocumentLayoutCoordinates: false);
     if (hit == null) return;
     final text = await _textOf(hit.page);
@@ -201,7 +217,18 @@ class _WorkspacePageState extends State<WorkspacePage> {
     });
   }
 
-  void _penMove(Offset local) {
+  void _penMove(PointerMoveEvent e) {
+    if (!_isPen(e)) {
+      final prev = _touchPointers[e.pointer];
+      if (prev != null && _touchPointers.length == 1) {
+        final delta = e.localPosition - prev;
+        _pdf.value = Matrix4.translationValues(delta.dx, delta.dy, 0) * _pdf.value;
+      }
+      _touchPointers[e.pointer] = e.localPosition;
+      return;
+    }
+    if (e.pointer != _penPointer) return;
+    final local = e.localPosition;
     if (_penText == null || _penPage == null) return;
     final hit = _pdf.getPdfPageHitTestResult(local, useDocumentLayoutCoordinates: false);
     if (hit == null || hit.page.pageNumber != _penPage) return;
@@ -209,7 +236,13 @@ class _WorkspacePageState extends State<WorkspacePage> {
     if (idx != null && idx != _penEnd) setState(() => _penEnd = idx);
   }
 
-  void _penUp() {
+  void _penUp(PointerEvent e) {
+    if (!_isPen(e)) {
+      _touchPointers.remove(e.pointer);
+      return;
+    }
+    if (e.pointer != _penPointer) return;
+    _penPointer = null;
     final text = _penText;
     if (text == null || _penStart == null || _penEnd == null || _penPage == null) {
       setState(() {
@@ -249,6 +282,17 @@ class _WorkspacePageState extends State<WorkspacePage> {
       _penEnd = null;
     });
     SpikeLog.log('excerpt-pen', 'page=$_penPage chars=${excerpt.length} auto=$_autoNode');
+    final key = '$_penPage:$start:$end';
+    final now = DateTime.now();
+    final duplicate = key == _lastExcerptKey &&
+        _lastExcerptAt != null &&
+        now.difference(_lastExcerptAt!).inSeconds < 3;
+    _lastExcerptKey = key;
+    _lastExcerptAt = now;
+    if (duplicate) {
+      setState(() => _pendingText = null);
+      return;
+    }
     if (_autoNode && excerpt.isNotEmpty) _excerpt();
   }
 
@@ -365,6 +409,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
   List<({Rect rect, int noteId, int color})> _highlightRectsInner() {
     if (!_pdf.isReady) return const [];
     final out = <({Rect rect, int noteId, int color})>[];
+    final seen = <String>{};
     for (final n in _notes) {
       if (n.boundsJson == null) continue;
       try {
@@ -379,6 +424,7 @@ class _WorkspacePageState extends State<WorkspacePage> {
           if (page == null || l == null || t == null || r == null || bo == null) {
             continue;
           }
+          if (!seen.add('$page:$l:$t:$r:$bo')) continue;
           final docRect = _pdf.calcRectForRectInsidePage(
             pageNumber: page,
             rect: PdfRect(l, t, r, bo),
@@ -529,6 +575,20 @@ class _WorkspacePageState extends State<WorkspacePage> {
           ),
         ),
         if (_inkActive) _inkOverlay('doc') else _inkDisplay('doc'),
+        if (_excerptMode)
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: _penDown,
+              onPointerMove: _penMove,
+              onPointerUp: _penUp,
+              onPointerCancel: _penUp,
+              child: CustomPaint(
+                painter: _PenPreviewPainter(_penPreviewRects()),
+                size: Size.infinite,
+              ),
+            ),
+          ),
         Positioned(
           left: 14,
           top: 14,
@@ -555,20 +615,6 @@ class _WorkspacePageState extends State<WorkspacePage> {
             ),
           ),
         ),
-        if (_excerptMode)
-          Positioned.fill(
-            child: Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: (e) => _penDown(e.localPosition),
-              onPointerMove: (e) => _penMove(e.localPosition),
-              onPointerUp: (_) => _penUp(),
-              onPointerCancel: (_) => _penUp(),
-              child: CustomPaint(
-                painter: _PenPreviewPainter(_penPreviewRects()),
-                size: Size.infinite,
-              ),
-            ),
-          ),
         if (_pendingText != null && !_autoNode)
           Positioned(
             left: 0,
