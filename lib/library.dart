@@ -19,6 +19,11 @@ class _LibraryPageState extends State<LibraryPage> {
   List<StudySet> _sets = [];
   int? _filterSetId; // null = all, -1 = unset
   bool _importing = false;
+  String _query = '';
+
+  List<Book> get _visibleBooks => _query.isEmpty
+      ? _books
+      : _books.where((b) => b.title.contains(_query)).toList();
 
   void _refresh() {
     if (_store == null) return;
@@ -206,6 +211,21 @@ class _LibraryPageState extends State<LibraryPage> {
               ),
               const SizedBox(width: 10),
               Chip(label: Text('书架 ${_books.length} 本')),
+              const SizedBox(width: 14),
+              SizedBox(
+                width: 260,
+                child: TextField(
+                  decoration: const InputDecoration(
+                    hintText: '搜索书名',
+                    prefixIcon: Icon(Icons.search, size: 20),
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.all(Radius.circular(999)),
+                    ),
+                  ),
+                  onChanged: (v) => setState(() => _query = v.trim()),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 14),
@@ -268,9 +288,9 @@ class _LibraryPageState extends State<LibraryPage> {
                       crossAxisSpacing: 16,
                       childAspectRatio: 0.78,
                     ),
-                    itemCount: _books.length,
+                    itemCount: _visibleBooks.length,
                     itemBuilder: (context, i) {
-                      final book = _books[i];
+                      final book = _visibleBooks[i];
                       final notes = _store!.notesForBook(book.id).length;
                       return Card(
                         child: InkWell(

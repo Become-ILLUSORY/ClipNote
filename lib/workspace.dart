@@ -1199,10 +1199,20 @@ class _WorkspacePageState extends State<WorkspacePage> {
                 onPressed: () => _editNode(null, createParentId: null, create: true),
                 icon: const Icon(Icons.add_circle_outline),
               ),
-              IconButton(
-                tooltip: '导出脑图 PNG',
-                onPressed: _notes.isEmpty ? null : _exportPng,
+              PopupMenuButton<String>(
+                tooltip: '导出脑图',
+                enabled: _notes.isNotEmpty,
                 icon: const Icon(Icons.ios_share),
+                onSelected: (v) {
+                  if (v == 'png') _exportPng();
+                  if (v == 'md') _exportText(markdown: true);
+                  if (v == 'opml') _exportText(markdown: false);
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(value: 'png', child: Text('导出 PNG 图片')),
+                  PopupMenuItem(value: 'md', child: Text('导出 Markdown')),
+                  PopupMenuItem(value: 'opml', child: Text('导出 OPML')),
+                ],
               ),
             ],
           ),
@@ -1524,6 +1534,63 @@ class _WorkspacePageState extends State<WorkspacePage> {
       widget.store.updateNoteTitle(node.id, result);
     }
     setState(_reload);
+  }
+
+  Future<void> _exportText({required bool markdown}) async {
+    final children = <int?, List<NoteNode>>{};
+    for (final n in _notes) {
+      children.putIfAbsent(n.parentId, () => []).add(n);
+    }
+    final buf = StringBuffer();
+    if (markdown) {
+      buf.writeln('# ${widget.book.title}');
+      void walk(NoteNode n, int depth) {
+        buf.writeln(
+            '${'  ' * depth}- ${n.title}${n.page != null ? ' (p${n.page})' : ''}');
+        for (final k in children[n.id] ?? const <NoteNode>[]) {
+          walk(k, depth + 1);
+        }
+      }
+
+      for (final r in children[null] ?? const <NoteNode>[]) {
+        walk(r, 0);
+      }
+    } else {
+      String esc(String t) => t
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;');
+      buf.writeln('<?xml version="1.0" encoding="UTF-8"?>');
+      buf.writeln('<opml version="2.0"><head><title>${esc(widget.book.title)}</title></head><body>');
+      void walk(NoteNode n, int depth) {
+        final kids = children[n.id] ?? const <NoteNode>[];
+        final indent = '  ' * (depth + 1);
+        if (kids.isEmpty) {
+          buf.writeln('$indent<outline text="${esc(n.title)}"/>');
+        } else {
+          buf.writeln('$indent<outline text="${esc(n.title)}">');
+          for (final k in kids) {
+            walk(k, depth + 1);
+          }
+          buf.writeln('$indent</outline>');
+        }
+      }
+
+      for (final r in children[null] ?? const <NoteNode>[]) {
+        walk(r, 0);
+      }
+      buf.writeln('</body></opml>');
+    }
+    final dir = await getApplicationDocumentsDirectory();
+    final ext = markdown ? 'md' : 'opml';
+    final file = File(
+        '${dir.path}/clipnote-mindmap-${DateTime.now().millisecondsSinceEpoch}.$ext');
+    await file.writeAsString(buf.toString(), flush: true);
+    SpikeLog.log('mind', 'export $ext -> ${file.path}');
+    await SharePlus.instance.share(
+      ShareParams(files: [XFile(file.path)], title: 'ClipNote 脑图导出'),
+    );
   }
 
   Future<void> _exportPng() async {
