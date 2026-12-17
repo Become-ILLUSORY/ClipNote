@@ -42,9 +42,18 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-      - name: Build Android APK (debug, arm64)
-        run: flutter build apk --debug --target-platform android-arm64
+      - name: Decode signing keystore
+        env:
+          CLIPNOTE_KEYSTORE_BASE64: ${{ secrets.CLIPNOTE_KEYSTORE_BASE64 }}
+        run: echo "$CLIPNOTE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/clipnote.jks"
+      - name: Build Android APK (release, arm64, signed)
+        env:
+          CLIPNOTE_KEYSTORE_PATH: ${{ runner.temp }}/clipnote.jks
+          CLIPNOTE_KEYSTORE_PASSWORD: ${{ secrets.CLIPNOTE_KEYSTORE_PASSWORD }}
+          CLIPNOTE_KEY_ALIAS: ${{ secrets.CLIPNOTE_KEY_ALIAS }}
+          CLIPNOTE_KEY_PASSWORD: ${{ secrets.CLIPNOTE_KEY_PASSWORD }}
+        run: flutter build apk --release --target-platform android-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: clipnote-spike-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          path: build/app/outputs/flutter-apk/app-release.apk
